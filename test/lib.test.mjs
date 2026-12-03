@@ -1,0 +1,283 @@
+/**
+ * lib.js 的单元测试。不依赖浏览器环境，直接 `node test/lib.test.mjs`。
+ */
+
+import assert from 'node:assert/strict';
+
+import {
+    BASE_RULES,
+    DEFAULT_SETTINGS,
+    buildSystemPrompt,
+    buildUserContent,
+    clampNumber,
+    collectContextBlocks,
+    extractCompletionText,
+    extractErrorMessage,
+    findLastAiMessageId,
+    formatDuration,
+    isErrorCompletion,
+    normalizeBaseUrl,
+    normalizeGlossary,
+    normalizeSettings,
+    splitIntoChunks,
+    validateApiConfig,
+} from '../lib.js';
+
+let failed = 0;
+let passed = 0;
+
+/** @param {string} name @param {() => void} fn */
+function test(name, fn) {
+    try {
+        fn();
+        passed += 1;
+        console.log(`  ok   ${name}`);
+    } catch (error) {
+        failed += 1;
+        console.error(`  FAIL ${name}\n       ${error.message}`);
+    }
+}
+
+console.log('\nnormalizeBaseUrl');
+
+test('去尾斜杠并补协议', () => {
+    assert.equal(normalizeBaseUrl('api.example.com/v1/'), 'https://api.example.com/v1');
+});
+
+test('保留完整 origin', () => {
+    assert.equal(normalizeBaseUrl('https://api.dfy.com/v1'), 'https://api.dfy.com/v1');
+});
+
+test('误粘贴完整端点时剥掉 /chat/completions', () => {
+    assert.equal(
+        normalizeBaseUrl('https://api.dfy.com/v1/chat/completions'),
+        'https://api.dfy.com/v1',
+    );
+});
+
+test('空值返回空串', () => {
+    assert.equal(normalizeBaseUrl('   '), '');
+    assert.equal(normalizeBaseUrl(undefined), '');
+});
+
+console.log('\nvalidateApiConfig');
+
+test('缺地址和模型时各报一条', () => {
+    const errors = validateApiConfig({ baseUrl: '', model: '' });
+    assert.equal(errors.length, 2);
+});
+
+test('合法配置无错误', () => {
+    assert.deepEqual(validateApiConfig({ baseUrl: 'https://x.test/v1', model: 'm' }), []);
+});
+
+test('非法地址被拦下', () => {
+    assert.equal(validateApiConfig({ baseUrl: 'http://', model: 'm' }).length, 1);
+});
+
+console.log('\nclampNumber / formatDuration');
+
+test('clampNumber 处理越界与非数字', () => {
+    assert.equal(clampNumber(5, 0, 2, 0.3), 2);
+    assert.equal(clampNumber(-1, 0, 2, 0.3), 0);
+    assert.equal(clampNumber('0.7', 0, 2, 0.3), 0.7);
+    assert.equal(clampNumber('abc', 0, 2, 0.3), 0.3);
+});
+
+test('formatDuration 秒级精度', () => {
+    assert.equal(formatDuration(1234), '1.2s');
+    assert.equal(formatDuration(45600), '46s');
+});
+
+console.log('\nsplitIntoChunks');
+
+test('短文本不分段', () => {
+    assert.deepEqual(splitIntoChunks('hello', 100), ['hello']);
+});
+
+test('空文本返回空数组', () => {
+    assert.deepEqual(splitIntoChunks('', 100), []);
+    assert.deepEqual(splitIntoChunks(null, 100), []);
+});
+
+test('分段无损：拼接后与原文完全一致（段落）', () => {
+    const paragraph = '这是第一段内容，用来测试分段逻辑是否正确。'.repeat(20);
+    const text = [paragraph, paragraph, paragraph, paragraph].join('\n\n');
+    const chunks = splitIntoChunks(text, 500);
+    assert.ok(chunks.length > 1, '应当分成多段');
+    assert.equal(chunks.join(''), text);
+});
+
+test('分段无损：无空行的超长中文', () => {
+    const text = '甲乙丙丁戊己庚辛壬癸'.repeat(400);
+    const chunks = splitIntoChunks(text, 300);
+    assert.ok(chunks.length > 1);
+    assert.equal(chunks.join(''), text);
+});
+
+test('每段长度不超过上限', () => {
+    const text = ('段落一。'.repeat(50) + '\n\n' + 'Paragraph two. '.repeat(50) + '\n\n').repeat(5);
+    const max = 260;
+    for (const chunk of splitIntoChunks(text, max)) {
+        assert.ok(chunk.length <= max, `chunk 超长: ${chunk.length} > ${max}`);
+    }
+});
+
+test('下限保护：maxChars 过小回落到 200', () => {
+    const text = 'a'.repeat(500);
+    const chunks = splitIntoChunks(text, 10);
+    assert.equal(chunks.join(''), text);
+    assert.ok(chunks.every((chunk) => chunk.length <= 200));
+});
+
+console.log('\n提示词组装');
+
+test('术语表按行解析并忽略注释与空行', () => {
+    const terms = normalizeGlossary('A => 甲\n\n# 注释\n B => 乙 ');
+    assert.deepEqual(terms, ['A => 甲', 'B => 乙']);
+});
+
+test('系统提示词包含预设正文、术语表与通用规则', () => {
+    const prompt = buildSystemPrompt({ system: '把英文翻成中文。' }, 'Astarion => 阿斯代伦');
+    assert.ok(prompt.includes('把英文翻成中文。'));
+    assert.ok(prompt.includes('Astarion => 阿斯代伦'));
+    assert.ok(prompt.includes(BASE_RULES));
+});
+
+test('没有预设正文和术语表时仍保留通用规则', () => {
+    const prompt = buildSystemPrompt({ system: '   ' }, '   ');
+    assert.equal(prompt, BASE_RULES);
+});
+
+test('无上文时 user 内容就是原文', () => {
+    assert.equal(buildUserContent('原文', []), '原文');
+    assert.equal(buildUserContent('原文'), '原文');
+});
+
+test('有上文时包上标记', () => {
+    const content = buildUserContent('原文', ['用户：你好']);
+    assert.ok(content.includes('用户：你好'));
+    assert.ok(content.includes('【以下是需要翻译的内容】'));
+    assert.ok(content.trimEnd().endsWith('原文'));
+});
+
+console.log('\n响应解析');
+
+test('OpenAI chat completion 取 choices[0].message.content', () => {
+    assert.equal(
+        extractCompletionText({ choices: [{ message: { content: '译文' } }] }),
+        '译文',
+    );
+});
+
+test('兼容 choices[0].text 与顶层 content', () => {
+    assert.equal(extractCompletionText({ choices: [{ text: 'A' }] }), 'A');
+    assert.equal(extractCompletionText({ content: 'B' }), 'B');
+});
+
+test('兼容数组形式的内容', () => {
+    assert.equal(
+        extractCompletionText({ choices: [{ message: { content: [{ type: 'text', text: '甲' }, { text: '乙' }] } }] }),
+        '甲乙',
+    );
+});
+
+test('无法识别时返回空串', () => {
+    assert.equal(extractCompletionText({ nope: 1 }), '');
+    assert.equal(extractCompletionText(null), '');
+});
+
+test('识别宿主包装的错误 completion', () => {
+    assert.equal(isErrorCompletion({ id: 'tauritavern-error-1700000000' }), true);
+    assert.equal(isErrorCompletion({ id: 'chatcmpl-1', choices: [] }), false);
+    assert.equal(isErrorCompletion({ error: { message: 'x' } }), true);
+});
+
+test('提取错误信息', () => {
+    assert.equal(extractErrorMessage({ error: 'boom' }), 'boom');
+    assert.equal(extractErrorMessage({ error: { message: 'boom2' } }), 'boom2');
+    assert.equal(
+        extractErrorMessage({ id: 'tauritavern-error-1', choices: [{ message: { content: '上游 401' } }] }),
+        '上游 401',
+    );
+});
+
+console.log('\n聊天记录');
+
+const chat = [
+    { is_user: true, mes: '用户第一句', name: 'User' },
+    { is_user: false, mes: 'AI 第一句', name: 'Aria' },
+    { is_user: true, mes: '用户第二句', name: 'User' },
+    { is_user: false, mes: '  ', name: 'Aria' },
+    { is_user: false, mes: 'AI 第二句', name: 'Aria' },
+    { is_user: false, mes: '...', name: 'Aria' },
+];
+
+test('找到最后一条非空 AI 消息', () => {
+    assert.equal(findLastAiMessageId(chat), 4);
+});
+
+test('没有 AI 消息时返回 -1', () => {
+    assert.equal(findLastAiMessageId([{ is_user: true, mes: 'x' }]), -1);
+    assert.equal(findLastAiMessageId(null), -1);
+});
+
+test('上文按时间正序返回且受条数限制', () => {
+    const blocks = collectContextBlocks(chat, 4, 2);
+    assert.equal(blocks.length, 2);
+    // 时间正序：最早的一条在前，空消息被跳过
+    assert.ok(blocks[0].endsWith('AI 第一句'));
+    assert.ok(blocks[1].endsWith('用户第二句'));
+});
+
+test('上文条数为 0 时不返回任何内容', () => {
+    assert.deepEqual(collectContextBlocks(chat, 4, 0), []);
+});
+
+test('超长上文被截断', () => {
+    const blocks = collectContextBlocks([{ is_user: false, mes: 'x'.repeat(50), name: 'A' }], 1, 1, 10);
+    assert.ok(blocks[0].includes('（截断）'));
+});
+
+console.log('\nnormalizeSettings');
+
+test('空设置补全默认值', () => {
+    const settings = normalizeSettings(undefined);
+    assert.equal(settings.presets.length, DEFAULT_SETTINGS.presets.length);
+    assert.equal(settings.activePresetId, DEFAULT_SETTINGS.presets[0].id);
+    assert.equal(settings.applyMode, 'display');
+    assert.equal(settings.contextMessages, 0);
+    assert.deepEqual(settings.history, []);
+});
+
+test('越界数值被夹紧', () => {
+    const settings = normalizeSettings({ api: { temperature: 9, maxTokens: -5, chunkChars: 1 }, contextMessages: 99 });
+    assert.equal(settings.api.temperature, 2);
+    assert.equal(settings.api.maxTokens, 16);
+    assert.equal(settings.api.chunkChars, 500);
+    assert.equal(settings.contextMessages, 20);
+});
+
+test('失效的 activePresetId 回落到第一个预设', () => {
+    const settings = normalizeSettings({ presets: [{ id: 'a', name: 'A', system: '' }], activePresetId: 'ghost' });
+    assert.equal(settings.activePresetId, 'a');
+});
+
+test('历史记录被裁剪到上限', () => {
+    const history = Array.from({ length: 10 }, (_, i) => ({ translated: `t${i}`, original: 'o', preset: 'p', at: i }));
+    const settings = normalizeSettings({ history });
+    assert.equal(settings.history.length, 3);
+    assert.equal(settings.history[0].translated, 't0');
+});
+
+test('未知 applyMode 回落到 display', () => {
+    assert.equal(normalizeSettings({ applyMode: 'wat' }).applyMode, 'display');
+    assert.equal(normalizeSettings({ applyMode: 'rewrite' }).applyMode, 'rewrite');
+});
+
+// ---------------------------------------------------------------------------
+
+console.log(`\n${passed} passed, ${failed} failed\n`);
+if (failed > 0) {
+    process.exitCode = 1;
+}

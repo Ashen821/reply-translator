@@ -1,0 +1,962 @@
+/**
+ * reply-translator — 用外部 LLM API 把酒馆里最新一条 AI 回复翻译成中文。
+ *
+ * 运行环境：TauriTavern（Tauri v2 + Rust 后端的 SillyTavern 移植版）。
+ * 纯前端第三方扩展，没有 Node 服务端，所以是「页面层」扩展：
+ *   - 网络请求走宿主已有的 /api/backends/chat-completions/generate 代理（由 Rust 发出，不受 CORS 限制）
+ *   - 译文默认只改显示（message.extra.display_text），原文继续进上下文
+ *
+ * 入口由 manifest.json 的 hooks.activate 指定，模块顶层不放任何副作用，
+ * 因为同一个 URL 可能既被作为 <script type="module"> 注入、又被 import() 一次。
+ */
+
+import {
+    EXT_NAME,
+    HISTORY_LIMIT,
+    buildSystemPrompt,
+    buildUserContent,
+    clampNumber,
+    collectContextBlocks,
+    extractCompletionText,
+    extractErrorMessage,
+    findLastAiMessageId,
+    formatDuration,
+    isErrorCompletion,
+    normalizeBaseUrl,
+    normalizeSettings,
+    splitIntoChunks,
+    validateApiConfig,
+} from './lib.js';
+
+const LOG = '[reply-translator]';
+const PANEL_ID = 'rt_panel';
+const FAB_ID = 'rt_fab';
+const GENERATE_ENDPOINT = '/api/backends/chat-completions/generate';
+
+/** @type {any} */
+let ctx = null;
+let initialized = false;
+
+/** 运行态：同一时刻只允许一次翻译 */
+let busy = false;
+/** @type {AbortController | null} */
+let abortController = null;
+let elapsedTimer = 0;
+let startedAt = 0;
+let progressText = '';
+
+const toast = {
+    success: (msg) => (globalThis.toastr?.success?.(msg) ?? console.log(LOG, msg)),
+    error: (msg) => (globalThis.toastr?.error?.(msg) ?? console.error(LOG, msg)),
+    info: (msg) => (globalThis.toastr?.info?.(msg) ?? console.log(LOG, msg)),
+};
+
+// ---------------------------------------------------------------------------
+// 小工具
+// ---------------------------------------------------------------------------
+
+/** @param {string} selector @param {ParentNode} [root] */
+const qs = (selector, root = document) => root.querySelector(selector);
+
+/**
+ * @param {string} text
+ * @param {number} limit
+ * @returns {string}
+ */
+function truncate(text, limit = 200) {
+    const value = String(text ?? '').replace(/\s+/g, ' ').trim();
+    return value.length > limit ? `${value.slice(0, limit)}…` : value;
+}
+
+/**
+ * @param {() => void} fn
+ * @param {number} wait
+ */
+function debounce(fn, wait = 400) {
+    let timer = 0;
+    return () => {
+        clearTimeout(timer);
+        timer = setTimeout(fn, wait);
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 设置
+// ---------------------------------------------------------------------------
+
+/** @returns {any} 已归一化、且与 extensionSettings 共享引用的设置对象 */
+function getSettings() {
+    const store = ctx.extensionSettings;
+    const settings = normalizeSettings(store[EXT_NAME]);
+    store[EXT_NAME] = settings;
+    return settings;
+}
+
+function saveSettings() {
+    ctx.saveSettingsDebounced();
+}
+
+function getActivePreset(settings = getSettings()) {
+    return (
+        settings.presets.find((preset) => preset.id === settings.activePresetId) ??
+        settings.presets[0] ??
+        { id: 'fallback', name: '默认', system: '' }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 网络：借宿主的 chat-completions 代理
+// ---------------------------------------------------------------------------
+
+/**
+ * 发一次 chat completion。用 custom 源 + reverse_proxy 携带用户自己的 base URL 和 key，
+ * 这样不需要改动酒馆的「连接」配置，也不用担心 WebView 的 CORS。
+ *
+ * @param {{
+ *   systemPrompt: string,
+ *   userContent: string,
+ *   signal?: AbortSignal,
+ *   maxTokens?: number,
+ *   temperature?: number,
+ * }} options
+ * @returns {Promise<string>}
+ */
+async function requestCompletion({ systemPrompt, userContent, signal, maxTokens, temperature }) {
+    const settings = getSettings();
+    const baseUrl = normalizeBaseUrl(settings.api.baseUrl);
+
+    const errors = validateApiConfig(settings.api);
+    if (errors.length > 0) {
+        throw new Error(errors.join('；'));
+    }
+
+    const payload = {
+        chat_completion_source: 'custom',
+        custom_url: '',
+        reverse_proxy: baseUrl,
+        proxy_password: settings.api.apiKey,
+        model: settings.api.model,
+        messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userContent },
+        ],
+        temperature: clampNumber(temperature ?? settings.api.temperature, 0, 2, 0.3),
+        max_tokens: Math.round(clampNumber(maxTokens ?? settings.api.maxTokens, 1, 32000, 4096)),
+        stream: false,
+    };
+
+    const response = await fetch(GENERATE_ENDPOINT, {
+        method: 'POST',
+        headers: ctx.getRequestHeaders(),
+        body: JSON.stringify(payload),
+        signal,
+    });
+
+    const raw = await response.text();
+    if (!response.ok) {
+        throw new Error(`接口返回 HTTP ${response.status}：${truncate(raw, 300)}`);
+    }
+
+    let data;
+    try {
+        data = JSON.parse(raw);
+    } catch {
+        throw new Error(`接口返回的不是 JSON：${truncate(raw, 300)}`);
+    }
+
+    if (isErrorCompletion(data)) {
+        const detail = extractErrorMessage(data);
+        throw new Error(detail || '生成失败，宿主没有返回错误详情');
+    }
+
+    const text = extractCompletionText(data).trim();
+    if (!text) {
+        throw new Error('模型返回了空内容');
+    }
+    return text;
+}
+
+// ---------------------------------------------------------------------------
+// 翻译主流程
+// ---------------------------------------------------------------------------
+
+/**
+ * 翻译指定消息。
+ * @param {number} messageId
+ * @param {{ force?: boolean }} [options] force = 忽略已有译文，重新翻译
+ */
+async function translateMessage(messageId, { force = false } = {}) {
+    if (busy) {
+        toast.info('上一次翻译还没结束，先等它完成');
+        return;
+    }
+
+    const settings = getSettings();
+    const configErrors = validateApiConfig(settings.api);
+    if (configErrors.length > 0) {
+        toast.error(`翻译未配置：${configErrors.join('；')}`);
+        expandPanel();
+        return;
+    }
+
+    const message = ctx.chat?.[messageId];
+    if (!message) {
+        toast.error('找不到这条消息');
+        return;
+    }
+
+    const original = String(message.mes ?? '');
+    if (!original.trim()) {
+        toast.error('这条消息没有内容可翻译');
+        return;
+    }
+
+    if (!force && (message.extra?.display_text || message.extra?.rt_original)) {
+        await restoreMessage(messageId);
+        return;
+    }
+
+    const preset = getActivePreset(settings);
+    const systemPrompt = buildSystemPrompt(preset, settings.glossary);
+    const contextBlocks = collectContextBlocks(ctx.chat, messageId, settings.contextMessages);
+    const chunks = splitIntoChunks(original, settings.api.chunkChars);
+
+    abortController = new AbortController();
+    setBusy(true);
+    progressText = chunks.length > 1 ? `1/${chunks.length}` : '';
+    setStatus(`翻译中…（${preset.name}）`);
+
+    try {
+        let translated = '';
+        for (let index = 0; index < chunks.length; index++) {
+            progressText = chunks.length > 1 ? `${index + 1}/${chunks.length}` : '';
+            // 上文只挂到第一段，避免分段时把同一段上文重复发送
+            const userContent = buildUserContent(chunks[index], index === 0 ? contextBlocks : []);
+            translated += await requestCompletion({
+                systemPrompt,
+                userContent,
+                signal: abortController.signal,
+            });
+        }
+
+        translated = translated.trim();
+        if (!translated) {
+            throw new Error('模型返回了空内容');
+        }
+
+        applyTranslation(message, original, translated);
+        pushHistory({
+            original,
+            translated,
+            preset: preset.name,
+            at: Date.now(),
+            messageId,
+        });
+
+        await ctx.updateMessageBlock(messageId, message);
+        await ctx.saveChat();
+
+        const elapsed = formatDuration(Date.now() - startedAt);
+        setStatus(`完成 · ${preset.name} · ${elapsed} · ${translated.length} 字`);
+        toast.success(
+            settings.applyMode === 'rewrite' ? '已改写为中文' : '已显示中文译文（原文仍进上下文）',
+        );
+    } catch (error) {
+        if (error?.name === 'AbortError') {
+            setStatus('已取消');
+            toast.info('已取消翻译');
+        } else {
+            const detail = truncate(error?.message ?? error, 300);
+            console.error(LOG, '翻译失败', error);
+            setStatus(`失败：${detail}`);
+            toast.error(`翻译失败：${detail}`);
+        }
+    } finally {
+        abortController = null;
+        setBusy(false);
+        progressText = '';
+    }
+}
+
+/**
+ * 把译文落到消息上。
+ * display 模式只覆盖显示层，原文留在 message.mes 里，后续生成仍然把原文发给模型；
+ * rewrite 模式直接改写 message.mes，并备份原文到 extra.rt_original 以便还原。
+ *
+ * @param {any} message
+ * @param {string} original
+ * @param {string} translated
+ */
+function applyTranslation(message, original, translated) {
+    const settings = getSettings();
+    if (!message.extra || typeof message.extra !== 'object') {
+        message.extra = {};
+    }
+
+    if (settings.applyMode === 'rewrite') {
+        message.extra.rt_original = original;
+        delete message.extra.display_text;
+        message.mes = translated;
+        if (
+            Array.isArray(message.swipes) &&
+            Number.isInteger(message.swipe_id) &&
+            message.swipes[message.swipe_id] === original
+        ) {
+            message.swipes[message.swipe_id] = translated;
+        }
+        return;
+    }
+
+    delete message.extra.rt_original;
+    message.extra.display_text = translated;
+}
+
+/**
+ * 还原成原文。
+ * @param {number} messageId
+ */
+async function restoreMessage(messageId) {
+    const message = ctx.chat?.[messageId];
+    if (!message) {
+        toast.error('找不到这条消息');
+        return;
+    }
+    if (!message.extra || typeof message.extra !== 'object') {
+        message.extra = {};
+    }
+
+    let changed = false;
+    if (message.extra.display_text) {
+        delete message.extra.display_text;
+        changed = true;
+    }
+    if (typeof message.extra.rt_original === 'string') {
+        const original = message.extra.rt_original;
+        message.mes = original;
+        if (
+            Array.isArray(message.swipes) &&
+            Number.isInteger(message.swipe_id) &&
+            typeof message.swipes[message.swipe_id] === 'string'
+        ) {
+            message.swipes[message.swipe_id] = original;
+        }
+        delete message.extra.rt_original;
+        changed = true;
+    }
+
+    if (!changed) {
+        toast.info('这条消息没有译文可以还原');
+        return;
+    }
+
+    await ctx.updateMessageBlock(messageId, message);
+    await ctx.saveChat();
+    setStatus('已还原原文');
+    toast.success('已还原原文');
+}
+
+/** 翻译当前聊天里最后一条 AI 回复 */
+async function translateLast(options = {}) {
+    const messageId = findLastAiMessageId(ctx.chat);
+    if (messageId < 0) {
+        toast.info('当前聊天里没有可翻译的 AI 回复');
+        return;
+    }
+    await translateMessage(messageId, options);
+}
+
+/** 还原最后一条 AI 回复的原文 */
+async function restoreLast() {
+    const messageId = findLastAiMessageId(ctx.chat);
+    if (messageId < 0) {
+        toast.info('当前聊天里没有可还原的 AI 回复');
+        return;
+    }
+    await restoreMessage(messageId);
+}
+
+// ---------------------------------------------------------------------------
+// 历史记录
+// ---------------------------------------------------------------------------
+
+/** @param {{original: string, translated: string, preset: string, at: number, messageId: number}} entry */
+function pushHistory(entry) {
+    const settings = getSettings();
+    settings.history.unshift(entry);
+    settings.history = settings.history.slice(0, HISTORY_LIMIT);
+    saveSettings();
+    renderHistory();
+}
+
+function renderHistory() {
+    const box = qs('#rt_history');
+    if (!box) return;
+
+    const settings = getSettings();
+    box.textContent = '';
+
+    if (settings.history.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'rt-muted';
+        empty.textContent = `暂无记录（只保留最近 ${HISTORY_LIMIT} 次）`;
+        box.append(empty);
+        return;
+    }
+
+    settings.history.forEach((entry, index) => {
+        const row = document.createElement('div');
+        row.className = 'rt-history-item';
+
+        const head = document.createElement('div');
+        head.className = 'rt-history-head';
+        const time = entry.at ? new Date(entry.at).toLocaleTimeString() : '';
+        head.textContent = `${index + 1}. ${entry.preset || '未命名'}${time ? ` · ${time}` : ''}`;
+        row.append(head);
+
+        const body = document.createElement('div');
+        body.className = 'rt-history-body';
+        body.textContent = truncate(entry.translated, 160);
+        body.title = entry.translated;
+        row.append(body);
+
+        const actions = document.createElement('div');
+        actions.className = 'rt-history-actions';
+
+        const copyButton = document.createElement('button');
+        copyButton.type = 'button';
+        copyButton.className = 'menu_button rt-small';
+        copyButton.textContent = '复制';
+        copyButton.addEventListener('click', async () => {
+            try {
+                await navigator.clipboard.writeText(entry.translated);
+                toast.success('已复制译文');
+            } catch {
+                toast.error('复制失败，浏览器拒绝了剪贴板访问');
+            }
+        });
+        actions.append(copyButton);
+
+        const viewButton = document.createElement('button');
+        viewButton.type = 'button';
+        viewButton.className = 'menu_button rt-small';
+        viewButton.textContent = '全文';
+        viewButton.addEventListener('click', () => {
+            const expanded = body.classList.toggle('rt-expanded');
+            body.textContent = expanded ? entry.translated : truncate(entry.translated, 160);
+            viewButton.textContent = expanded ? '收起' : '全文';
+        });
+        actions.append(viewButton);
+
+        row.append(actions);
+        box.append(row);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 设置面板
+// ---------------------------------------------------------------------------
+
+/** 静态骨架：不含任何用户数据，所有值插入后再由 JS 填入 */
+function panelMarkup() {
+    return `
+<div class="inline-drawer">
+    <div class="inline-drawer-toggle inline-drawer-header">
+        <b>回复翻译器</b>
+        <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+    </div>
+    <div class="inline-drawer-content">
+        <div class="rt-section">
+            <div class="rt-section-title">接口</div>
+            <label class="rt-field">
+                <span>API 地址</span>
+                <input id="rt_base_url" class="text_pole" type="text" placeholder="https://api.example.com/v1" />
+            </label>
+            <label class="rt-field">
+                <span>API Key</span>
+                <input id="rt_api_key" class="text_pole" type="password" placeholder="sk-..." autocomplete="off" />
+            </label>
+            <label class="rt-field">
+                <span>模型</span>
+                <input id="rt_model" class="text_pole" type="text" placeholder="gpt-4o-mini" />
+            </label>
+            <div class="rt-inline">
+                <label class="rt-field rt-field-mini">
+                    <span>温度</span>
+                    <input id="rt_temperature" class="text_pole" type="number" min="0" max="2" step="0.1" />
+                </label>
+                <label class="rt-field rt-field-mini">
+                    <span>最大输出</span>
+                    <input id="rt_max_tokens" class="text_pole" type="number" min="16" max="32000" step="256" />
+                </label>
+                <label class="rt-field rt-field-mini">
+                    <span>分段长度</span>
+                    <input id="rt_chunk_chars" class="text_pole" type="number" min="500" max="60000" step="500" />
+                </label>
+            </div>
+            <div class="rt-inline">
+                <button id="rt_test_connection" type="button" class="menu_button">测试连接</button>
+                <span class="rt-muted">第一次会让 App 弹窗询问是否允许访问该域名，同意即可。</span>
+            </div>
+        </div>
+
+        <div class="rt-section">
+            <div class="rt-section-title">提示词预设</div>
+            <div id="rt_preset_chips" class="rt-chips"></div>
+            <textarea id="rt_preset_system" class="text_pole rt-textarea" rows="8" placeholder="选中预设的系统提示词"></textarea>
+            <div class="rt-inline">
+                <input id="rt_new_preset_name" class="text_pole rt-grow" type="text" placeholder="新预设名称" />
+                <button id="rt_new_preset" type="button" class="menu_button">新建</button>
+                <button id="rt_delete_preset" type="button" class="menu_button">删除当前</button>
+            </div>
+        </div>
+
+        <div class="rt-section">
+            <div class="rt-section-title">术语表</div>
+            <textarea id="rt_glossary" class="text_pole rt-textarea" rows="4" placeholder="每行一条，原文 => 译文，例如：&#10;Astarion => 阿斯代伦&#10;Sneak Attack => 偷袭"></textarea>
+            <div class="rt-muted">空行和 # 开头的行会被忽略，内容会追加到每次请求的系统提示词里。</div>
+        </div>
+
+        <div class="rt-section">
+            <div class="rt-section-title">行为</div>
+            <label class="rt-field">
+                <span>替换方式</span>
+                <select id="rt_apply_mode" class="text_pole">
+                    <option value="display">只显示译文（原文仍进上下文，推荐）</option>
+                    <option value="rewrite">直接改写原文（聊天记录变中文）</option>
+                </select>
+            </label>
+            <label class="rt-field">
+                <span>上文条数</span>
+                <input id="rt_context_messages" class="text_pole" type="number" min="0" max="20" step="1" />
+            </label>
+            <div class="rt-muted">默认 0：每次翻译完全独立，不受上一次影响。设成 1~3 可以把前几条消息当语境参考。</div>
+            <label class="rt-checkbox">
+                <input id="rt_fab_enabled" type="checkbox" />
+                <span>显示悬浮按钮（可拖动，点一下翻译最新回复，再点一下还原）</span>
+            </label>
+        </div>
+
+        <div class="rt-section">
+            <div class="rt-inline">
+                <button id="rt_translate_last" type="button" class="menu_button">翻译最新回复</button>
+                <button id="rt_restore_last" type="button" class="menu_button">还原原文</button>
+            </div>
+            <div id="rt_status" class="rt-status"></div>
+        </div>
+
+        <div class="rt-section">
+            <div class="rt-section-title">最近翻译</div>
+            <div id="rt_history" class="rt-history"></div>
+            <button id="rt_clear_history" type="button" class="menu_button rt-small">清空记录</button>
+        </div>
+    </div>
+</div>`;
+}
+
+function mountPanel() {
+    if (document.getElementById(PANEL_ID)) return;
+
+    const container =
+        document.getElementById('extensions_settings2') ?? document.getElementById('extensions_settings');
+    if (!container) {
+        console.error(LOG, '找不到扩展设置面板容器');
+        return;
+    }
+
+    const wrapper = document.createElement('div');
+    wrapper.id = PANEL_ID;
+    wrapper.className = 'reply-translator';
+    wrapper.innerHTML = panelMarkup();
+    container.append(wrapper);
+
+    wirePanel();
+    syncInputs();
+    renderPresetChips();
+    renderHistory();
+}
+
+function wirePanel() {
+    const settings = getSettings;
+
+    const saveDebounced = debounce(saveSettings, 400);
+
+    const bindText = (selector, apply) => {
+        const element = qs(selector);
+        if (!element) return;
+        element.addEventListener('input', () => {
+            apply(element.value);
+            saveDebounced();
+        });
+    };
+
+    bindText('#rt_base_url', (value) => {
+        settings().api.baseUrl = value;
+    });
+    bindText('#rt_api_key', (value) => {
+        settings().api.apiKey = value;
+    });
+    bindText('#rt_model', (value) => {
+        settings().api.model = value;
+    });
+    bindText('#rt_glossary', (value) => {
+        settings().glossary = value;
+    });
+
+    bindText('#rt_temperature', (value) => {
+        settings().api.temperature = clampNumber(value, 0, 2, 0.3);
+    });
+    bindText('#rt_max_tokens', (value) => {
+        settings().api.maxTokens = Math.round(clampNumber(value, 16, 32000, 4096));
+    });
+    bindText('#rt_chunk_chars', (value) => {
+        settings().api.chunkChars = Math.round(clampNumber(value, 500, 60000, 8000));
+    });
+    bindText('#rt_context_messages', (value) => {
+        settings().contextMessages = Math.round(clampNumber(value, 0, 20, 0));
+    });
+
+    qs('#rt_apply_mode')?.addEventListener('change', (event) => {
+        const value = event.target instanceof HTMLSelectElement ? event.target.value : 'display';
+        settings().applyMode = value === 'rewrite' ? 'rewrite' : 'display';
+        saveSettings();
+    });
+
+    qs('#rt_fab_enabled')?.addEventListener('change', (event) => {
+        const checked = event.target instanceof HTMLInputElement ? event.target.checked : true;
+        settings().fabEnabled = checked;
+        saveSettings();
+        syncFabVisibility();
+    });
+
+    qs('#rt_preset_system')?.addEventListener(
+        'input',
+        debounce(() => {
+            const preset = getActivePreset();
+            preset.system = qs('#rt_preset_system')?.value ?? '';
+            saveSettings();
+        }, 400),
+    );
+
+    qs('#rt_new_preset')?.addEventListener('click', () => {
+        const nameInput = qs('#rt_new_preset_name');
+        const name = String(nameInput?.value ?? '').trim();
+        if (!name) {
+            toast.info('先给新预设起个名字');
+            return;
+        }
+        const current = settings();
+        const id = `preset-${Date.now()}`;
+        current.presets.push({ id, name, system: '' });
+        current.activePresetId = id;
+        if (nameInput) nameInput.value = '';
+        saveSettings();
+        renderPresetChips();
+        syncPresetEditor();
+        toast.success(`已新建预设「${name}」`);
+    });
+
+    qs('#rt_delete_preset')?.addEventListener('click', () => {
+        const current = settings();
+        if (current.presets.length <= 1) {
+            toast.info('至少保留一个预设');
+            return;
+        }
+        const preset = getActivePreset(current);
+        current.presets = current.presets.filter((item) => item.id !== preset.id);
+        current.activePresetId = current.presets[0].id;
+        saveSettings();
+        renderPresetChips();
+        syncPresetEditor();
+        toast.success(`已删除预设「${preset.name}」`);
+    });
+
+    qs('#rt_translate_last')?.addEventListener('click', () => {
+        void translateLast({ force: true });
+    });
+    qs('#rt_restore_last')?.addEventListener('click', () => {
+        void restoreLast();
+    });
+    qs('#rt_test_connection')?.addEventListener('click', () => {
+        void testConnection();
+    });
+    qs('#rt_clear_history')?.addEventListener('click', () => {
+        const current = settings();
+        current.history = [];
+        saveSettings();
+        renderHistory();
+        toast.success('已清空翻译记录');
+    });
+}
+
+/** 把设置里的值回填到控件（只在挂载时调用一次，避免打断用户输入） */
+function syncInputs() {
+    const settings = getSettings();
+    const set = (selector, value) => {
+        const element = qs(selector);
+        if (element && 'value' in element) element.value = String(value ?? '');
+    };
+
+    set('#rt_base_url', settings.api.baseUrl);
+    set('#rt_api_key', settings.api.apiKey);
+    set('#rt_model', settings.api.model);
+    set('#rt_temperature', settings.api.temperature);
+    set('#rt_max_tokens', settings.api.maxTokens);
+    set('#rt_chunk_chars', settings.api.chunkChars);
+    set('#rt_glossary', settings.glossary);
+    set('#rt_context_messages', settings.contextMessages);
+
+    const mode = qs('#rt_apply_mode');
+    if (mode) mode.value = settings.applyMode;
+
+    const fabToggle = qs('#rt_fab_enabled');
+    if (fabToggle instanceof HTMLInputElement) fabToggle.checked = settings.fabEnabled;
+
+    syncPresetEditor();
+}
+
+function syncPresetEditor() {
+    const preset = getActivePreset();
+    const textarea = qs('#rt_preset_system');
+    if (textarea) textarea.value = preset.system;
+}
+
+function renderPresetChips() {
+    const box = qs('#rt_preset_chips');
+    if (!box) return;
+
+    const settings = getSettings();
+    box.textContent = '';
+
+    for (const preset of settings.presets) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'menu_button rt-chip';
+        chip.textContent = preset.name;
+        chip.title = preset.name;
+        if (preset.id === settings.activePresetId) chip.classList.add('rt-chip-active');
+        chip.addEventListener('click', () => {
+            const current = getSettings();
+            current.activePresetId = preset.id;
+            saveSettings();
+            renderPresetChips();
+            syncPresetEditor();
+        });
+        box.append(chip);
+    }
+}
+
+function setStatus(text) {
+    const element = qs('#rt_status');
+    if (element) element.textContent = text;
+}
+
+function expandPanel() {
+    const drawer = qs(`#${PANEL_ID} .inline-drawer`);
+    if (!drawer) return;
+    drawer.classList.remove('closedDrawer');
+    const icon = qs(`#${PANEL_ID} .inline-drawer-icon`);
+    icon?.classList.remove('down');
+}
+
+async function testConnection() {
+    const settings = getSettings();
+    const errors = validateApiConfig(settings.api);
+    if (errors.length > 0) {
+        toast.error(errors.join('；'));
+        return;
+    }
+
+    setStatus('测试连接中…');
+    try {
+        const reply = await requestCompletion({
+            systemPrompt: 'You are a connectivity test. Reply with exactly: OK',
+            userContent: 'ping',
+            maxTokens: 16,
+            temperature: 0,
+        });
+        setStatus(`连接正常：${truncate(reply, 60) || '(空回复)'}`);
+        toast.success('连接正常');
+    } catch (error) {
+        const detail = truncate(error?.message ?? error, 200);
+        setStatus(`连接失败：${detail}`);
+        toast.error(`连接失败：${detail}`);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 悬浮按钮
+// ---------------------------------------------------------------------------
+
+function mountFab() {
+    let fab = document.getElementById(FAB_ID);
+    if (!fab) {
+        fab = document.createElement('div');
+        fab.id = FAB_ID;
+        fab.className = 'rt-fab';
+        fab.setAttribute('role', 'button');
+        fab.setAttribute('aria-label', '翻译最新回复');
+        fab.innerHTML =
+            '<i class="fa-solid fa-language rt-fab-icon"></i><span class="rt-fab-badge" hidden></span>';
+        document.body.append(fab);
+        wireFabDrag(fab);
+    }
+    syncFabPosition();
+    syncFabVisibility();
+}
+
+function wireFabDrag(fab) {
+    let dragging = false;
+    let moved = false;
+    let startX = 0;
+    let startY = 0;
+    let originRight = 0;
+    let originBottom = 0;
+
+    fab.addEventListener('pointerdown', (event) => {
+        if (event.button !== undefined && event.button !== 0) return;
+        dragging = true;
+        moved = false;
+        startX = event.clientX;
+        startY = event.clientY;
+        const settings = getSettings();
+        originRight = settings.fabPos.right;
+        originBottom = settings.fabPos.bottom;
+        fab.setPointerCapture?.(event.pointerId);
+        event.preventDefault();
+    });
+
+    fab.addEventListener('pointermove', (event) => {
+        if (!dragging) return;
+        const dx = event.clientX - startX;
+        const dy = event.clientY - startY;
+        if (!moved && Math.hypot(dx, dy) < 8) return;
+        moved = true;
+
+        const size = fab.offsetWidth || 52;
+        const right = clampNumber(originRight - dx, 4, window.innerWidth - size - 4, originRight);
+        const bottom = clampNumber(originBottom - dy, 4, window.innerHeight - size - 4, originBottom);
+        fab.style.right = `${right}px`;
+        fab.style.bottom = `${bottom}px`;
+        fab.dataset.rtRight = String(Math.round(right));
+        fab.dataset.rtBottom = String(Math.round(bottom));
+    });
+
+    const endDrag = (event) => {
+        if (!dragging) return;
+        dragging = false;
+        fab.releasePointerCapture?.(event?.pointerId);
+
+        if (!moved) {
+            void onFabTap();
+            return;
+        }
+
+        const settings = getSettings();
+        settings.fabPos = {
+            right: Number(fab.dataset.rtRight) || settings.fabPos.right,
+            bottom: Number(fab.dataset.rtBottom) || settings.fabPos.bottom,
+        };
+        saveSettings();
+    };
+
+    fab.addEventListener('pointerup', endDrag);
+    fab.addEventListener('pointercancel', () => {
+        dragging = false;
+    });
+}
+
+function syncFabPosition() {
+    const fab = document.getElementById(FAB_ID);
+    if (!fab) return;
+    const settings = getSettings();
+    fab.style.right = `${settings.fabPos.right}px`;
+    fab.style.bottom = `${settings.fabPos.bottom}px`;
+}
+
+function syncFabVisibility() {
+    const fab = document.getElementById(FAB_ID);
+    if (!fab) return;
+    fab.hidden = !getSettings().fabEnabled;
+}
+
+function setBusy(next) {
+    busy = next;
+    const fab = document.getElementById(FAB_ID);
+    const badge = fab?.querySelector('.rt-fab-badge');
+
+    if (!next) {
+        clearInterval(elapsedTimer);
+        elapsedTimer = 0;
+        fab?.classList.remove('rt-busy');
+        if (badge) {
+            badge.hidden = true;
+            badge.textContent = '';
+        }
+        return;
+    }
+
+    startedAt = Date.now();
+    fab?.classList.add('rt-busy');
+    if (badge) {
+        badge.hidden = false;
+        badge.textContent = '0.0s';
+    }
+    clearInterval(elapsedTimer);
+    elapsedTimer = setInterval(() => {
+        if (!badge) return;
+        const elapsed = formatDuration(Date.now() - startedAt);
+        badge.textContent = progressText ? `${progressText} ${elapsed}` : elapsed;
+    }, 200);
+}
+
+/**
+ * 点悬浮按钮：翻译 ↔ 还原。
+ * 翻译进行中再点一下就是取消。
+ */
+async function onFabTap() {
+    if (busy) {
+        abortController?.abort();
+        return;
+    }
+
+    const messageId = findLastAiMessageId(ctx.chat);
+    if (messageId < 0) {
+        toast.info('当前聊天里没有可翻译的 AI 回复');
+        return;
+    }
+
+    const message = ctx.chat[messageId];
+    if (message.extra?.display_text || message.extra?.rt_original) {
+        await restoreMessage(messageId);
+        return;
+    }
+
+    await translateMessage(messageId);
+}
+
+// ---------------------------------------------------------------------------
+// 入口
+// ---------------------------------------------------------------------------
+
+export async function activate() {
+    if (initialized) return;
+    initialized = true;
+
+    ctx = globalThis.SillyTavern?.getContext?.();
+    if (!ctx) {
+        console.error(LOG, '拿不到 SillyTavern.getContext()，扩展无法启动');
+        return;
+    }
+
+    mountPanel();
+    mountFab();
+
+    // 聊天切换后历史记录仍属于这个扩展，不需要清空；只刷新一次展示即可。
+    try {
+        ctx.eventSource?.on?.('chat_id_changed', () => renderHistory());
+    } catch (error) {
+        console.warn(LOG, '订阅 chat_id_changed 失败', error);
+    }
+
+    console.log(LOG, '已加载');
+}

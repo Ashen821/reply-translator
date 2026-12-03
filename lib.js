@@ -1,0 +1,478 @@
+/**
+ * reply-translator 纯逻辑层。
+ *
+ * 这里不引用 DOM、jQuery 或 SillyTavern 全局，方便在 Node 里直接做单元测试
+ * （见 test/lib.test.mjs）。index.js 负责所有 UI 与运行时胶水。
+ */
+
+export const EXT_NAME = 'reply-translator';
+
+/** 历史记录保留条数（需求：至少保留最近三次） */
+export const HISTORY_LIMIT = 3;
+
+/** 每次请求都追加的通用规则，优先级高于具体预设 */
+export const BASE_RULES = [
+    '通用规则（优先级最高，与上面的风格要求冲突时以本节为准）：',
+    '1. 只输出译文本身。不要输出任何前言、后记、说明、标题或代码块围栏。',
+    '2. 完整保留原文的 Markdown 语法（**加粗**、*斜体*、> 引用、列表、表格）、HTML 标签与换行结构。',
+    '3. 形如 {{char}}、{{user}}、{{...}} 的模板宏必须原样保留：不要翻译，也不要替换成具体名字。',
+    '4. 代码块、行内代码、命令行、URL、数字与骰点表达式（如 1d20+5、2d6+3）保持原样，不要计算结果。',
+    '5. 如果原文已经是简体中文，原样返回，不要改写。',
+].join('\n');
+
+export const DEFAULT_PRESETS = [
+    {
+        id: 'en-zh',
+        name: '英文 → 中文（跑团 / DND）',
+        system: [
+            '你是一位资深的中文 TRPG 译者，长期翻译《龙与地下城》《克苏鲁的呼唤》等桌面角色扮演文本。请把下面这段英文翻译成简体中文。',
+            '译文要求：',
+            '- 术语使用跑团圈通行译法（advantage 优势、saving throw 豁免检定、Armor Class 护甲等级、difficulty class 难度等级、HP 生命值等；AC、DC、HP、d20 这类缩写可保留英文）。',
+            '- 骰点写法原样保留，例如 1d20+5、2d6，不要换算成结果。',
+            '- 对话、动作描写、心理描写保持原有的叙述视角与语气，不要改写成书面报告腔。',
+            '- 不要添加原文没有的内容，不要解释，不要总结。',
+        ].join('\n'),
+    },
+    {
+        id: 'ja-zh',
+        name: '日文 → 中文（轻小说 / 视觉小说）',
+        system: [
+            '你是一位专业的中日文学译者，长期翻译日本轻小说与视觉小说。请把下面这段日文翻译成简体中文。',
+            '译文要求：',
+            '- 保留原文的叙述节奏、段落切分和语气层次；敬语、亲疏关系用中文的自然表达体现，不要生硬直译成「我明白了的说」这类伪日式句式。',
+            '- 拟声词、拟态词翻译成中文对应表达，不要保留片假名。',
+            '- 人名、地名、专有名词按通行译法处理；没有通行译法时统一使用音译或保留日文原字，全篇保持一致。',
+            '- 不要添加原文没有的内容，不要解释，不要总结。',
+        ].join('\n'),
+    },
+    {
+        id: 'auto',
+        name: '通用 / 自动检测语言',
+        system: [
+            '你是一位专业的文学译者。请先识别下面这段文本的语言，再把它翻译成简体中文。',
+            '译文要求：',
+            '- 忠实传达原意，保留原有段落结构、换行和语气。',
+            '- 人名、地名、专有名词前后译法保持一致。',
+            '- 不要添加原文没有的内容，不要解释，不要总结。',
+        ].join('\n'),
+    },
+];
+
+/** 默认设置。注意：这是一份模板，使用前必须深拷贝。 */
+export const DEFAULT_SETTINGS = {
+    api: {
+        baseUrl: '',
+        apiKey: '',
+        model: '',
+        temperature: 0.3,
+        maxTokens: 4096,
+        chunkChars: 8000,
+    },
+    presets: DEFAULT_PRESETS,
+    activePresetId: 'en-zh',
+    glossary: '',
+    contextMessages: 0,
+    /** display = 只改显示（原文仍进上下文）；rewrite = 直接改写消息内容 */
+    applyMode: 'display',
+    fabEnabled: true,
+    fabPos: { right: 14, bottom: 140 },
+    history: [],
+};
+
+// ---------------------------------------------------------------------------
+// 数值与格式
+// ---------------------------------------------------------------------------
+
+/**
+ * @param {unknown} value
+ * @param {number} min
+ * @param {number} max
+ * @param {number} fallback
+ * @returns {number}
+ */
+export function clampNumber(value, min, max, fallback) {
+    const n = typeof value === 'number' ? value : Number.parseFloat(String(value ?? ''));
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+}
+
+/**
+ * @param {number} ms
+ * @returns {string} 形如 "12.3s"
+ */
+export function formatDuration(ms) {
+    const seconds = Math.max(0, Number(ms) || 0) / 1000;
+    return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
+}
+
+// ---------------------------------------------------------------------------
+// 端点与设置校验
+// ---------------------------------------------------------------------------
+
+/**
+ * 把用户填写的地址规范成 base URL。
+ * 接受 "api.example.com/v1"、"https://api.example.com/v1/"、
+ * 以及误粘贴的完整端点 "https://api.example.com/v1/chat/completions"。
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function normalizeBaseUrl(raw) {
+    let url = String(raw ?? '').trim();
+    if (!url) return '';
+    if (!/^https?:\/\//i.test(url)) {
+        url = `https://${url}`;
+    }
+    url = url.replace(/\/+$/, '');
+    url = url.replace(/\/chat\/completions$/i, '');
+    return url.replace(/\/+$/, '');
+}
+
+/**
+ * @param {{ baseUrl?: string, model?: string }} api
+ * @returns {string[]} 空数组表示配置可用
+ */
+export function validateApiConfig(api) {
+    const errors = [];
+    const baseUrl = normalizeBaseUrl(api?.baseUrl);
+    if (!baseUrl) {
+        errors.push('还没有填写 API 地址');
+    } else {
+        try {
+            const parsed = new URL(baseUrl);
+            if (!parsed.hostname) errors.push(`API 地址不合法：${baseUrl}`);
+        } catch {
+            errors.push(`API 地址不合法：${baseUrl}`);
+        }
+    }
+    if (!String(api?.model ?? '').trim()) {
+        errors.push('还没有填写模型名');
+    }
+    return errors;
+}
+
+// ---------------------------------------------------------------------------
+// 提示词组装
+// ---------------------------------------------------------------------------
+
+/**
+ * 把术语表原始文本切成条目：按行切，忽略空行和 # 开头的注释行。
+ * @param {unknown} raw
+ * @returns {string[]}
+ */
+export function normalizeGlossary(raw) {
+    return String(raw ?? '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith('#'));
+}
+
+/**
+ * @param {string[]} terms
+ * @returns {string}
+ */
+export function formatGlossary(terms) {
+    return [
+        '术语表（原文 => 译文；命中时必须使用右侧译法，不要自行发挥）：',
+        ...terms.map((term) => `- ${term}`),
+    ].join('\n');
+}
+
+/**
+ * 最终 system prompt = 预设正文 + 术语表 + 通用规则。
+ * @param {{ system?: string } | null | undefined} preset
+ * @param {unknown} glossary
+ * @returns {string}
+ */
+export function buildSystemPrompt(preset, glossary) {
+    const parts = [];
+    const body = String(preset?.system ?? '').trim();
+    if (body) parts.push(body);
+
+    const terms = normalizeGlossary(glossary);
+    if (terms.length > 0) parts.push(formatGlossary(terms));
+
+    parts.push(BASE_RULES);
+    return parts.join('\n\n');
+}
+
+/**
+ * 组装 user 消息。没有上文时直接给原文，避免多余的标签被模型照抄。
+ * @param {string} text
+ * @param {string[]} [contextBlocks] 已经格式化好的上文行
+ * @returns {string}
+ */
+export function buildUserContent(text, contextBlocks = []) {
+    const body = String(text ?? '');
+    const blocks = Array.isArray(contextBlocks)
+        ? contextBlocks.filter((block) => typeof block === 'string' && block.trim())
+        : [];
+    if (blocks.length === 0) return body;
+
+    return [
+        '【以下是对话上文，仅供理解语境，不要翻译】',
+        ...blocks,
+        '',
+        '【以下是需要翻译的内容】',
+        body,
+    ].join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// 分段
+// ---------------------------------------------------------------------------
+
+/**
+ * 在句读/空格处硬切，保证返回的每段拼接起来与输入完全一致。
+ * @param {string} text
+ * @param {number} max
+ * @returns {string[]}
+ */
+function hardSplit(text, max) {
+    const out = [];
+    let rest = text;
+
+    while (rest.length > max) {
+        let cut = max;
+        for (const sep of ['\n', '。', '！', '？', '. ', '! ', '? ', '; ', ', ', ' ']) {
+            const at = rest.lastIndexOf(sep, max - 1);
+            if (at > max * 0.5) {
+                cut = Math.min(max, at + sep.length);
+                break;
+            }
+        }
+        out.push(rest.slice(0, cut));
+        rest = rest.slice(cut);
+    }
+
+    if (rest) out.push(rest);
+    return out;
+}
+
+/**
+ * 按空行分段后装箱；超长段落再硬切。不变式：chunks.join('') === text。
+ * @param {string} text
+ * @param {number} maxChars
+ * @returns {string[]}
+ */
+export function splitIntoChunks(text, maxChars) {
+    const src = String(text ?? '');
+    const max = Math.max(200, Math.round(Number(maxChars)) || 8000);
+    if (!src) return [];
+    if (src.length <= max) return [src];
+
+    const parts = src.split(/(\n{2,})/);
+    const chunks = [];
+    let buffer = '';
+
+    for (const part of parts) {
+        if (!part) continue;
+
+        if (buffer.length + part.length <= max) {
+            buffer += part;
+            continue;
+        }
+
+        if (buffer) {
+            chunks.push(buffer);
+            buffer = '';
+        }
+
+        if (part.length <= max) {
+            buffer = part;
+            continue;
+        }
+
+        for (const piece of hardSplit(part, max)) {
+            if (buffer.length + piece.length > max) {
+                chunks.push(buffer);
+                buffer = '';
+            }
+            buffer += piece;
+        }
+    }
+
+    if (buffer) chunks.push(buffer);
+    return chunks;
+}
+
+// ---------------------------------------------------------------------------
+// 响应解析
+// ---------------------------------------------------------------------------
+
+/**
+ * TauriTavern 生成失败时会用 `tauritavern-error-*` 开头的 id 包一层假 completion，
+ * 这里把它识别出来，避免把错误文本当成译文写进聊天记录。
+ * @param {any} data
+ * @returns {boolean}
+ */
+export function isErrorCompletion(data) {
+    if (!data || typeof data !== 'object') return false;
+    const id = String(data.id ?? '');
+    if (id.startsWith('tauritavern-error')) return true;
+    if (data.error === true) return true;
+    return typeof data.error === 'object' && data.error !== null;
+}
+
+/**
+ * 从各种可能的 completion 形状里取出正文。
+ * @param {any} data
+ * @returns {string}
+ */
+export function extractCompletionText(data) {
+    if (typeof data === 'string') return data;
+    if (!data || typeof data !== 'object') return '';
+
+    const choice = data.choices?.[0];
+    const candidates = [
+        choice?.message?.content,
+        choice?.text,
+        choice?.delta?.content,
+        data.content,
+        data.text,
+    ];
+
+    for (const candidate of candidates) {
+        if (typeof candidate === 'string') return candidate;
+        if (Array.isArray(candidate)) {
+            return candidate
+                .map((part) => (typeof part === 'string' ? part : String(part?.text ?? '')))
+                .join('');
+        }
+    }
+
+    return '';
+}
+
+/**
+ * 把上游返回的错误内容压成一行可读文本。
+ * @param {any} data
+ * @returns {string}
+ */
+export function extractErrorMessage(data) {
+    if (!data) return '';
+    if (typeof data === 'string') return data;
+    const nested = data.error;
+    if (typeof nested === 'string') return nested;
+    if (nested && typeof nested === 'object') {
+        const message = nested.message ?? nested.error ?? '';
+        if (message) return String(message);
+    }
+    const text = extractCompletionText(data).trim();
+    if (text) return text;
+    if (typeof data.message === 'string') return data.message;
+    return '';
+}
+
+// ---------------------------------------------------------------------------
+// 聊天记录
+// ---------------------------------------------------------------------------
+
+/**
+ * 找最后一条 AI 消息的下标：跳过用户消息、空消息。
+ * @param {any[]} chat
+ * @returns {number} 找不到返回 -1
+ */
+export function findLastAiMessageId(chat) {
+    if (!Array.isArray(chat)) return -1;
+    for (let i = chat.length - 1; i >= 0; i--) {
+        const message = chat[i];
+        if (!message || message.is_user) continue;
+        if (typeof message.mes !== 'string') continue;
+        if (!message.mes.trim()) continue;
+        if (message.mes.trim() === '...') continue;
+        return i;
+    }
+    return -1;
+}
+
+/**
+ * 收集上文消息（从 messageId 往前数，跳过用户消息）。
+ * @param {any[]} chat
+ * @param {number} messageId
+ * @param {number} count
+ * @param {number} [maxCharsPerMessage]
+ * @returns {string[]}
+ */
+export function collectContextBlocks(chat, messageId, count, maxCharsPerMessage = 1200) {
+    const limit = Math.max(0, Math.round(Number(count)) || 0);
+    if (limit === 0 || !Array.isArray(chat)) return [];
+
+    const blocks = [];
+    for (let i = messageId - 1; i >= 0 && blocks.length < limit; i--) {
+        const message = chat[i];
+        if (!message || typeof message.mes !== 'string' || !message.mes.trim()) continue;
+        // 上文按「谁说的」标注，给模型一点说话人线索
+        const speaker = message.is_user ? '用户' : String(message.name || 'AI');
+        let text = message.mes.trim();
+        if (text.length > maxCharsPerMessage) {
+            text = `${text.slice(0, maxCharsPerMessage)}…（截断）`;
+        }
+        blocks.unshift(`${speaker}：${text}`);
+    }
+    return blocks;
+}
+
+// ---------------------------------------------------------------------------
+// 设置归一化
+// ---------------------------------------------------------------------------
+
+/**
+ * 把持久化读出来的设置补齐成完整、可用的结构（容忍旧版本残缺数据）。
+ * @param {any} raw
+ * @returns {any}
+ */
+export function normalizeSettings(raw) {
+    const defaults = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const settings = { ...defaults, ...source };
+
+    const api = source.api && typeof source.api === 'object' ? source.api : {};
+    settings.api = {
+        baseUrl: String(api.baseUrl ?? defaults.api.baseUrl).trim(),
+        apiKey: String(api.apiKey ?? defaults.api.apiKey),
+        model: String(api.model ?? defaults.api.model).trim(),
+        temperature: clampNumber(api.temperature, 0, 2, defaults.api.temperature),
+        maxTokens: Math.round(clampNumber(api.maxTokens, 16, 32000, defaults.api.maxTokens)),
+        chunkChars: Math.round(clampNumber(api.chunkChars, 500, 60000, defaults.api.chunkChars)),
+    };
+
+    const presets = Array.isArray(source.presets)
+        ? source.presets
+            .filter((preset) => preset && typeof preset === 'object' && typeof preset.id === 'string' && preset.id)
+            .map((preset) => ({
+                id: preset.id,
+                name: String(preset.name ?? preset.id),
+                system: String(preset.system ?? ''),
+            }))
+        : [];
+    settings.presets = presets.length > 0 ? presets : defaults.presets;
+
+    const activeExists = settings.presets.some((preset) => preset.id === source.activePresetId);
+    settings.activePresetId = activeExists ? source.activePresetId : settings.presets[0].id;
+
+    settings.glossary = String(source.glossary ?? '');
+    settings.contextMessages = Math.round(clampNumber(source.contextMessages, 0, 20, 0));
+    settings.applyMode = source.applyMode === 'rewrite' ? 'rewrite' : 'display';
+    settings.fabEnabled = source.fabEnabled !== false;
+
+    const pos = source.fabPos && typeof source.fabPos === 'object' ? source.fabPos : {};
+    settings.fabPos = {
+        right: Math.round(clampNumber(pos.right, 4, 4000, defaults.fabPos.right)),
+        bottom: Math.round(clampNumber(pos.bottom, 4, 4000, defaults.fabPos.bottom)),
+    };
+
+    settings.history = Array.isArray(source.history)
+        ? source.history
+            .filter((entry) => entry && typeof entry.translated === 'string')
+            .slice(0, HISTORY_LIMIT)
+            .map((entry) => ({
+                translated: entry.translated,
+                original: String(entry.original ?? ''),
+                preset: String(entry.preset ?? ''),
+                at: Number(entry.at) || 0,
+                messageId: Number(entry.messageId) || 0,
+            }))
+        : [];
+
+    return settings;
+}
