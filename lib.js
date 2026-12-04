@@ -16,9 +16,96 @@ export const BASE_RULES = [
     '1. 只输出译文本身。不要输出任何前言、后记、说明、标题或代码块围栏。',
     '2. 完整保留原文的 Markdown 语法（**加粗**、*斜体*、> 引用、列表、表格）、HTML 标签与换行结构。',
     '3. 形如 {{char}}、{{user}}、{{...}} 的模板宏必须原样保留：不要翻译，也不要替换成具体名字。',
-    '4. 代码块、行内代码、命令行、URL、数字与骰点表达式（如 1d20+5、2d6+3）保持原样，不要计算结果。',
-    '5. 如果原文已经是简体中文，原样返回，不要改写。',
+    '4. 形如 [[BLOCK_0]]、[[BLOCK_1]] 的占位符代表不允许翻译的代码、HTML 或宏。必须原样照抄，数量和先后顺序都不能改变，也不能翻译或增删。',
+    '5. 代码块、行内代码、命令行、URL、数字与骰点表达式（如 1d20+5、2d6+3）保持原样，不要计算结果。',
+    '6. 如果原文已经是简体中文，原样返回，不要改写。',
 ].join('\n');
+
+/** 占位符前缀，形如 [[BLOCK_3]] */
+const PROTECT_TOKEN = 'BLOCK_';
+
+/**
+ * 把不该被翻译的片段挖出来换成占位符，避免模型改写它们。
+ *
+ * 处理顺序很关键：先整块（代码围栏、script/style、宏），再单个标签。
+ * @param {string} text
+ * @returns {{ masked: string, blocks: string[] }}
+ */
+export function maskProtected(text) {
+    /** @type {string[]} */
+    const blocks = [];
+    const keep = (value) => {
+        blocks.push(value);
+        return `[[${PROTECT_TOKEN}${blocks.length - 1}]]`;
+    };
+
+    let masked = String(text ?? '');
+
+    // 1. ``` 围栏代码
+    masked = masked.replace(/```[\s\S]*?```/g, keep);
+    // 2. script / style 整块
+    masked = masked.replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, keep);
+    // 3. HTML 注释
+    masked = masked.replace(/<!--[\s\S]*?-->/g, keep);
+    // 4. SillyTavern 宏 {{...}}
+    masked = masked.replace(/\{\{[\s\S]{0,300}?\}\}/g, keep);
+    // 5. 剩下的 HTML 标签
+    masked = masked.replace(/<\/?[a-zA-Z][^<>]{0,500}>/g, keep);
+
+    // 上面是按「类别」依次挖的，占位符编号和它们在正文里的先后顺序不一致。
+    // 这里按出现位置重新编号，保证 [[BLOCK_0]] 一定在最前面，还原时才能按顺序填回去。
+    const provisional = blocks.map((_, index) => `[[${PROTECT_TOKEN}${index}]]`);
+    const ordered = provisional
+        .map((token, index) => ({ index, at: masked.indexOf(token) }))
+        .filter((item) => item.at >= 0)
+        .sort((a, b) => a.at - b.at);
+
+    for (const [order, item] of ordered.entries()) {
+        masked = masked.split(provisional[item.index]).join(`[[${PROTECT_TOKEN}TMP_${order}]]`);
+    }
+    for (const order of ordered.keys()) {
+        masked = masked.split(`[[${PROTECT_TOKEN}TMP_${order}]]`).join(`[[${PROTECT_TOKEN}${order}]]`);
+    }
+
+    return { masked, blocks: ordered.map((item) => blocks[item.index]) };
+}
+
+/**
+ * 把占位符换回原文。占位符被模型改动过就抛错——宁可这次不生效，也不能把状态栏写坏。
+ * @param {string} text
+ * @param {string[]} blocks
+ * @returns {string}
+ */
+export function restoreProtected(text, blocks) {
+    if (!Array.isArray(blocks) || blocks.length === 0) return String(text ?? '');
+
+    let out = String(text ?? '');
+
+    // 先确认每个占位符都恰好出现一次
+    for (let index = 0; index < blocks.length; index++) {
+        const token = `[[${PROTECT_TOKEN}${index}]]`;
+        const occurrences = out.split(token).length - 1;
+        if (occurrences !== 1) {
+            throw new Error(
+                `模型把占位符 ${token} 弄丢了或改动了（期望 1 处，实际 ${occurrences} 处）。为避免破坏状态栏/代码，本次翻译没有应用。可以重试一次，或在设置里关掉「保护代码块与标签」。`,
+            );
+        }
+    }
+
+    // 再按顺序替换，顺便验证顺序
+    let cursor = 0;
+    for (let index = 0; index < blocks.length; index++) {
+        const token = `[[${PROTECT_TOKEN}${index}]]`;
+        const at = out.indexOf(token, cursor);
+        if (at === -1) {
+            throw new Error(`占位符顺序被模型打乱了（${token}），本次翻译没有应用。`);
+        }
+        out = out.slice(0, at) + blocks[index] + out.slice(at + token.length);
+        cursor = at + blocks[index].length;
+    }
+
+    return out;
+}
 
 export const DEFAULT_PRESETS = [
     {
@@ -74,6 +161,10 @@ export const DEFAULT_SETTINGS = {
     contextMessages: 0,
     /** display = 只改显示（原文仍进上下文）；rewrite = 直接改写消息内容 */
     applyMode: 'display',
+    /** 代码块 / HTML 标签 / {{宏}} 不送去翻译 */
+    protectCode: true,
+    /** true = 不分段，整条一次性发出去 */
+    noChunk: false,
     fabEnabled: true,
     fabPos: { right: 14, bottom: 140 },
     history: [],
@@ -519,7 +610,7 @@ export function normalizeSettings(raw) {
         model: String(api.model ?? defaults.api.model).trim(),
         temperature: clampNumber(api.temperature, 0, 2, defaults.api.temperature),
         maxTokens: Math.round(clampNumber(api.maxTokens, 16, 32000, defaults.api.maxTokens)),
-        chunkChars: Math.round(clampNumber(api.chunkChars, 500, 60000, defaults.api.chunkChars)),
+        chunkChars: Math.round(clampNumber(api.chunkChars, 500, 200000, defaults.api.chunkChars)),
     };
 
     const presets = Array.isArray(source.presets)
@@ -539,6 +630,8 @@ export function normalizeSettings(raw) {
     settings.glossary = String(source.glossary ?? '');
     settings.contextMessages = Math.round(clampNumber(source.contextMessages, 0, 20, 0));
     settings.applyMode = source.applyMode === 'rewrite' ? 'rewrite' : 'display';
+    settings.protectCode = source.protectCode !== false;
+    settings.noChunk = source.noChunk === true;
     settings.fabEnabled = source.fabEnabled !== false;
 
     const pos = source.fabPos && typeof source.fabPos === 'object' ? source.fabPos : {};

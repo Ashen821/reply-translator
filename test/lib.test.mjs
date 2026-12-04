@@ -17,9 +17,11 @@ import {
     findLastAiMessageId,
     formatDuration,
     isErrorCompletion,
+    maskProtected,
     normalizeBaseUrl,
     normalizeGlossary,
     normalizeSettings,
+    restoreProtected,
     splitIntoChunks,
     validateApiConfig,
 } from '../lib.js';
@@ -318,6 +320,54 @@ test('超长上文被截断', () => {
     assert.ok(blocks[0].includes('（截断）'));
 });
 
+console.log('\n代码 / 标签保护');
+
+test('HTML 标签被换成占位符，正文留下', () => {
+    const { masked, blocks } = maskProtected('<div class="status">HP 100</div>');
+    assert.equal(blocks.length, 2);
+    assert.ok(masked.includes('HP 100'));
+    assert.ok(!masked.includes('<div'));
+});
+
+test('{{宏}} 和代码围栏整块保护', () => {
+    const { masked, blocks } = maskProtected('{{char}} 说：\n```js\nconsole.log(1)\n```');
+    assert.equal(blocks.length, 2);
+    assert.ok(!masked.includes('{{char}}'));
+    assert.ok(!masked.includes('console.log'));
+});
+
+test('script 整块算一段（内部的 <div> 不再单独拆）', () => {
+    const { blocks } = maskProtected('<script>var a = "<div>";</script>');
+    assert.equal(blocks.length, 1);
+});
+
+test('还原后与原文逐字一致', () => {
+    const text = '你好<div class="x">世界</div>，{{user}} 请看 <span>这里</span>';
+    const { masked, blocks } = maskProtected(text);
+    assert.equal(restoreProtected(masked, blocks), text);
+});
+
+test('占位符丢了就报错，不静默写坏消息', () => {
+    const { blocks } = maskProtected('<div>a</div>');
+    assert.throws(() => restoreProtected('译文里没有占位符', blocks), /弄丢|改动|顺序/);
+});
+
+test('占位符顺序被打乱就报错', () => {
+    const { blocks } = maskProtected('<div>a</div>');
+    assert.throws(() => restoreProtected('[[BLOCK_1]] x [[BLOCK_0]]', blocks), /顺序|弄丢|改动/);
+});
+
+test('没有占位符时原样返回', () => {
+    assert.equal(restoreProtected('纯文本', []), '纯文本');
+    assert.equal(restoreProtected('纯文本', undefined), '纯文本');
+});
+
+test('纯文本不会被改动', () => {
+    const { masked, blocks } = maskProtected('只是普通的一句话，没有任何标签。');
+    assert.equal(blocks.length, 0);
+    assert.equal(masked, '只是普通的一句话，没有任何标签。');
+});
+
 console.log('\nnormalizeSettings');
 
 test('空设置补全默认值', () => {
@@ -352,6 +402,18 @@ test('历史记录被裁剪到上限', () => {
 test('未知 applyMode 回落到 display', () => {
     assert.equal(normalizeSettings({ applyMode: 'wat' }).applyMode, 'display');
     assert.equal(normalizeSettings({ applyMode: 'rewrite' }).applyMode, 'rewrite');
+});
+
+test('保护默认开着，分段默认开着', () => {
+    const settings = normalizeSettings({});
+    assert.equal(settings.protectCode, true);
+    assert.equal(settings.noChunk, false);
+});
+
+test('保护可以关掉，不分段可以打开', () => {
+    const settings = normalizeSettings({ protectCode: false, noChunk: true });
+    assert.equal(settings.protectCode, false);
+    assert.equal(settings.noChunk, true);
 });
 
 // ---------------------------------------------------------------------------

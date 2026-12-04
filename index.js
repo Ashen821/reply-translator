@@ -23,9 +23,11 @@ import {
     findLastAiMessageId,
     formatDuration,
     isErrorCompletion,
+    maskProtected,
     normalizeBaseUrl,
     normalizeGlossary,
     normalizeSettings,
+    restoreProtected,
     splitIntoChunks,
     validateApiConfig,
 } from './lib.js';
@@ -249,12 +251,24 @@ async function translateMessage(messageId, { force = false } = {}) {
     const preset = getActivePreset(settings);
     const systemPrompt = buildSystemPrompt(preset, settings.glossary);
     const contextBlocks = collectContextBlocks(ctx.chat, messageId, settings.contextMessages);
-    const chunks = splitIntoChunks(original, settings.api.chunkChars);
+
+    // 把代码块 / HTML 标签 / {{宏}} 先挖出来换成占位符，翻译完再原样填回去。
+    // 状态栏、前端渲染被翻译成「一堆代码」就是这里没保护住导致的。
+    const protectedParts = settings.protectCode
+        ? maskProtected(original)
+        : { masked: original, blocks: [] };
+    const chunks = settings.noChunk
+        ? protectedParts.masked
+            ? [protectedParts.masked]
+            : []
+        : splitIntoChunks(protectedParts.masked, settings.api.chunkChars);
 
     abortController = new AbortController();
     setBusy(true);
     progressText = chunks.length > 1 ? `1/${chunks.length}` : '';
-    setStatus(`翻译中…（${preset.name}）`);
+    setStatus(
+        `翻译中…（${preset.name}${protectedParts.blocks.length > 0 ? `，已保护 ${protectedParts.blocks.length} 段代码/标签` : ''}）`,
+    );
 
     try {
         let translated = '';
@@ -272,6 +286,10 @@ async function translateMessage(messageId, { force = false } = {}) {
         translated = translated.trim();
         if (!translated) {
             throw new Error('模型返回了空内容');
+        }
+
+        if (protectedParts.blocks.length > 0) {
+            translated = restoreProtected(translated, protectedParts.blocks);
         }
 
         applyTranslation(message, original, translated);
@@ -521,9 +539,18 @@ function panelMarkup() {
                 </label>
                 <label class="rt-field rt-field-mini">
                     <span>分段长度</span>
-                    <input id="rt_chunk_chars" class="text_pole" type="number" min="500" max="60000" step="500" />
+                    <input id="rt_chunk_chars" class="text_pole" type="number" min="500" max="200000" step="500" />
                 </label>
             </div>
+            <label class="rt-checkbox">
+                <input id="rt_no_chunk" type="checkbox" />
+                <span>一次翻译完（不分段）</span>
+            </label>
+            <label class="rt-checkbox">
+                <input id="rt_protect_code" type="checkbox" />
+                <span>保护代码块 / HTML 标签 / {{宏}}（不送去翻译，原样保留）</span>
+            </label>
+            <div class="rt-muted">状态栏、前端渲染这类内容必须开着保护，否则模型会把标签当正文改写，显示成一堆代码。</div>
             <div class="rt-inline">
                 <button id="rt_test_connection" type="button" class="menu_button">测试连接</button>
                 <span class="rt-muted">第一次会让 App 弹窗询问是否允许访问该域名，同意即可。</span>
@@ -652,7 +679,7 @@ function wirePanel() {
         settings().api.maxTokens = Math.round(clampNumber(value, 16, 32000, 4096));
     });
     bindText('#rt_chunk_chars', (value) => {
-        settings().api.chunkChars = Math.round(clampNumber(value, 500, 60000, 8000));
+        settings().api.chunkChars = Math.round(clampNumber(value, 500, 200000, 8000));
     });
     bindText('#rt_context_messages', (value) => {
         settings().contextMessages = Math.round(clampNumber(value, 0, 20, 0));
@@ -669,6 +696,18 @@ function wirePanel() {
         settings().fabEnabled = checked;
         saveSettings();
         syncFabVisibility();
+    });
+
+    qs('#rt_no_chunk')?.addEventListener('change', (event) => {
+        const checked = event.target instanceof HTMLInputElement ? event.target.checked : false;
+        settings().noChunk = checked;
+        saveSettings();
+    });
+
+    qs('#rt_protect_code')?.addEventListener('change', (event) => {
+        const checked = event.target instanceof HTMLInputElement ? event.target.checked : true;
+        settings().protectCode = checked;
+        saveSettings();
     });
 
     qs('#rt_preset_system')?.addEventListener(
@@ -775,6 +814,12 @@ function syncInputs() {
 
     const fabToggle = qs('#rt_fab_enabled');
     if (fabToggle instanceof HTMLInputElement) fabToggle.checked = settings.fabEnabled;
+
+    const noChunkToggle = qs('#rt_no_chunk');
+    if (noChunkToggle instanceof HTMLInputElement) noChunkToggle.checked = settings.noChunk;
+
+    const protectToggle = qs('#rt_protect_code');
+    if (protectToggle instanceof HTMLInputElement) protectToggle.checked = settings.protectCode;
 
     syncPresetEditor();
 }
