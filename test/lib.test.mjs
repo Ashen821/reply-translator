@@ -21,6 +21,7 @@ import {
     normalizeBaseUrl,
     normalizeGlossary,
     normalizeSettings,
+    readTranslationState,
     restoreProtected,
     splitIntoChunks,
     validateApiConfig,
@@ -318,6 +319,66 @@ test('上文条数为 0 时不返回任何内容', () => {
 test('超长上文被截断', () => {
     const blocks = collectContextBlocks([{ is_user: false, mes: 'x'.repeat(50), name: 'A' }], 1, 1, 10);
     assert.ok(blocks[0].includes('（截断）'));
+});
+
+console.log('\n译文缓存状态');
+
+test('没有缓存时返回 null', () => {
+    assert.equal(readTranslationState({ mes: 'x' }), null);
+    assert.equal(readTranslationState({ mes: 'x', extra: {} }), null);
+    assert.equal(readTranslationState(null), null);
+});
+
+test('display 模式：显示中与已隐藏都能读出来', () => {
+    const shown = readTranslationState({
+        mes: 'Hello',
+        extra: { rt_original: 'Hello', rt_translation: '你好', rt_mode: 'display', display_text: '你好' },
+    });
+    assert.equal(shown.shown, true);
+    assert.equal(shown.mode, 'display');
+    assert.equal(shown.translation, '你好');
+
+    const hidden = readTranslationState({
+        mes: 'Hello',
+        extra: { rt_original: 'Hello', rt_translation: '你好', rt_mode: 'display' },
+    });
+    assert.equal(hidden.shown, false);
+    assert.equal(hidden.translation, '你好');
+});
+
+test('原文被编辑过，缓存作废', () => {
+    assert.equal(
+        readTranslationState({
+            mes: 'Hello, edited',
+            extra: { rt_original: 'Hello', rt_translation: '你好', rt_mode: 'display', display_text: '你好' },
+        }),
+        null,
+    );
+});
+
+test('rewrite 模式：显示中与已切回原文', () => {
+    const showing = readTranslationState({
+        mes: '你好',
+        extra: { rt_original: 'Hello', rt_translation: '你好', rt_mode: 'rewrite' },
+    });
+    assert.equal(showing.shown, true);
+
+    const back = readTranslationState({
+        mes: 'Hello',
+        extra: { rt_original: 'Hello', rt_translation: '你好', rt_mode: 'rewrite' },
+    });
+    assert.equal(back.shown, false);
+    assert.equal(back.original, 'Hello');
+});
+
+test('rewrite 模式下出现第三种内容，缓存作废', () => {
+    assert.equal(
+        readTranslationState({
+            mes: '别的',
+            extra: { rt_original: 'Hello', rt_translation: '你好', rt_mode: 'rewrite' },
+        }),
+        null,
+    );
 });
 
 console.log('\n代码 / 标签保护');

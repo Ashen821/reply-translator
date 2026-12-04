@@ -27,6 +27,7 @@ import {
     normalizeBaseUrl,
     normalizeGlossary,
     normalizeSettings,
+    readTranslationState,
     restoreProtected,
     splitIntoChunks,
     validateApiConfig,
@@ -243,9 +244,8 @@ async function translateMessage(messageId, { force = false } = {}) {
         return;
     }
 
-    if (!force && (message.extra?.display_text || message.extra?.rt_original)) {
-        await restoreMessage(messageId);
-        return;
+    if (force) {
+        clearTranslation(message);
     }
 
     const preset = getActivePreset(settings);
@@ -328,9 +328,9 @@ async function translateMessage(messageId, { force = false } = {}) {
 }
 
 /**
- * 把译文落到消息上。
+ * 把译文落到消息上，并把原文和译文都缓存到 extra.rt_* 里。
  * display 模式只覆盖显示层，原文留在 message.mes 里，后续生成仍然把原文发给模型；
- * rewrite 模式直接改写 message.mes，并备份原文到 extra.rt_original 以便还原。
+ * rewrite 模式直接改写 message.mes，原文留在 rt_original 里。
  *
  * @param {any} message
  * @param {string} original
@@ -342,26 +342,78 @@ function applyTranslation(message, original, translated) {
         message.extra = {};
     }
 
+    message.extra.rt_original = original;
+    message.extra.rt_translation = translated;
+    message.extra.rt_mode = settings.applyMode;
+
     if (settings.applyMode === 'rewrite') {
-        message.extra.rt_original = original;
         delete message.extra.display_text;
-        message.mes = translated;
-        if (
-            Array.isArray(message.swipes) &&
-            Number.isInteger(message.swipe_id) &&
-            message.swipes[message.swipe_id] === original
-        ) {
-            message.swipes[message.swipe_id] = translated;
-        }
+        setMessageText(message, translated);
         return;
     }
 
-    delete message.extra.rt_original;
     message.extra.display_text = translated;
 }
 
 /**
- * 还原成原文。
+ * 同时改写 mes 和当前这条 swipe，保持数据一致。
+ * @param {any} message
+ * @param {string} text
+ */
+function setMessageText(message, text) {
+    message.mes = text;
+    if (
+        Array.isArray(message.swipes) &&
+        Number.isInteger(message.swipe_id) &&
+        typeof message.swipes[message.swipe_id] === 'string'
+    ) {
+        message.swipes[message.swipe_id] = text;
+    }
+}
+
+/**
+ * 切换「显示译文 / 显示原文」。只改显示，不重新调用 API。
+ * @param {any} message
+ * @param {boolean} visible
+ * @returns {boolean} 是否切换成功
+ */
+function setTranslationVisible(message, visible) {
+    const state = readTranslationState(message);
+    if (!state) return false;
+
+    if (state.mode === 'rewrite') {
+        setMessageText(message, visible ? state.translation : state.original);
+        return true;
+    }
+
+    if (visible) {
+        message.extra.display_text = state.translation;
+    } else {
+        delete message.extra.display_text;
+    }
+    return true;
+}
+
+/**
+ * 丢掉缓存的译文（重新翻译前调用）。
+ * rewrite 模式下会先把原文写回去，避免拿译文当原文再翻一次。
+ * @param {any} message
+ */
+function clearTranslation(message) {
+    const state = readTranslationState(message);
+    if (state && state.mode === 'rewrite' && message.mes === state.translation) {
+        setMessageText(message, state.original);
+    }
+
+    if (!message.extra || typeof message.extra !== 'object') return;
+    delete message.extra.display_text;
+    delete message.extra.rt_translation;
+    delete message.extra.rt_original;
+    delete message.extra.rt_mode;
+}
+
+/**
+ * 还原成原文（保留译文缓存，方便再切回来）。
  * @param {number} messageId
  */
 async function restoreMessage(messageId) {
@@ -370,38 +422,16 @@ async function restoreMessage(messageId) {
         toast.error('找不到这条消息');
         return;
     }
-    if (!message.extra || typeof message.extra !== 'object') {
-        message.extra = {};
-    }
 
-    let changed = false;
-    if (message.extra.display_text) {
-        delete message.extra.display_text;
-        changed = true;
-    }
-    if (typeof message.extra.rt_original === 'string') {
-        const original = message.extra.rt_original;
-        message.mes = original;
-        if (
-            Array.isArray(message.swipes) &&
-            Number.isInteger(message.swipe_id) &&
-            typeof message.swipes[message.swipe_id] === 'string'
-        ) {
-            message.swipes[message.swipe_id] = original;
-        }
-        delete message.extra.rt_original;
-        changed = true;
-    }
-
-    if (!changed) {
+    if (!setTranslationVisible(message, false)) {
         toast.info('这条消息没有译文可以还原');
         return;
     }
 
     await ctx.updateMessageBlock(messageId, message);
     await ctx.saveChat();
-    setStatus('已还原原文');
-    toast.success('已还原原文');
+    setStatus('已回到原文（译文还在，点悬浮按钮可以切回来）');
+    toast.success('已回到原文');
 }
 
 /** 翻译当前聊天里最后一条 AI 回复 */
@@ -928,7 +958,8 @@ function mountFab() {
         fab.id = FAB_ID;
         fab.className = 'rt-fab';
         fab.setAttribute('role', 'button');
-        fab.setAttribute('aria-label', '翻译最新回复');
+        fab.setAttribute('aria-label', '翻译最新回复（长按更多操作）');
+        fab.title = '点一下：翻译 / 切换原文与译文；长按：更多操作';
         fab.innerHTML =
             '<i class="fa-solid fa-language rt-fab-icon"></i><span class="rt-fab-badge" hidden></span>';
         document.body.append(fab);
@@ -945,11 +976,29 @@ function wireFabDrag(fab) {
     let startY = 0;
     let originRight = 0;
     let originBottom = 0;
+    let pressTimer = 0;
+    let longPressFired = false;
+
+    const cancelPress = () => {
+        clearTimeout(pressTimer);
+        pressTimer = 0;
+    };
 
     fab.addEventListener('pointerdown', (event) => {
         if (event.button !== undefined && event.button !== 0) return;
+
+        // 菜单开着的时候，这一下只用来关菜单
+        if (document.getElementById(MENU_ID)) {
+            closeFabMenu();
+            dragging = false;
+            longPressFired = false;
+            cancelPress();
+            return;
+        }
+
         dragging = true;
         moved = false;
+        longPressFired = false;
         startX = event.clientX;
         startY = event.clientY;
         const settings = getSettings();
@@ -957,6 +1006,16 @@ function wireFabDrag(fab) {
         originBottom = settings.fabPos.bottom;
         fab.setPointerCapture?.(event.pointerId);
         event.preventDefault();
+
+        cancelPress();
+        pressTimer = setTimeout(() => {
+            pressTimer = 0;
+            if (moved || !dragging) return;
+            longPressFired = true;
+            dragging = false;
+            fab.releasePointerCapture?.(event.pointerId);
+            openFabMenu();
+        }, LONG_PRESS_MS);
     });
 
     fab.addEventListener('pointermove', (event) => {
@@ -965,6 +1024,7 @@ function wireFabDrag(fab) {
         const dy = event.clientY - startY;
         if (!moved && Math.hypot(dx, dy) < 8) return;
         moved = true;
+        cancelPress();
 
         const size = fab.offsetWidth || 52;
         const right = clampNumber(originRight - dx, 4, window.innerWidth - size - 4, originRight);
@@ -976,9 +1036,12 @@ function wireFabDrag(fab) {
     });
 
     const endDrag = (event) => {
+        cancelPress();
         if (!dragging) return;
         dragging = false;
         fab.releasePointerCapture?.(event?.pointerId);
+
+        if (longPressFired) return; // 长按已经处理过了
 
         if (!moved) {
             void onFabTap();
@@ -995,7 +1058,14 @@ function wireFabDrag(fab) {
 
     fab.addEventListener('pointerup', endDrag);
     fab.addEventListener('pointercancel', () => {
+        cancelPress();
         dragging = false;
+    });
+
+    // 桌面端右键也能出菜单
+    fab.addEventListener('contextmenu', (event) => {
+        event.preventDefault();
+        openFabMenu();
     });
 }
 
@@ -1044,8 +1114,11 @@ function setBusy(next) {
 }
 
 /**
- * 点悬浮按钮：翻译 ↔ 还原。
- * 翻译进行中再点一下就是取消。
+ * 点悬浮按钮：
+ *   - 有缓存译文 → 原文 / 译文来回切（不重新调用 API）
+ *   - 没有译文 → 翻译
+ *   - 翻译进行中 → 取消
+ * 长按出小菜单，可以强制重新翻译。
  */
 async function onFabTap() {
     if (busy) {
@@ -1060,12 +1133,163 @@ async function onFabTap() {
     }
 
     const message = ctx.chat[messageId];
-    if (message.extra?.display_text || message.extra?.rt_original) {
-        await restoreMessage(messageId);
+    const state = readTranslationState(message);
+
+    if (state) {
+        setTranslationVisible(message, !state.shown);
+        await ctx.updateMessageBlock(messageId, message);
+        await ctx.saveChat();
+        setStatus(state.shown ? '已回到原文（译文还在）' : '已显示译文');
         return;
     }
 
     await translateMessage(messageId);
+}
+
+// ---------------------------------------------------------------------------
+// 长按菜单
+// ---------------------------------------------------------------------------
+
+const MENU_ID = 'rt_fab_menu';
+const LONG_PRESS_MS = 520;
+
+/**
+ * 长按悬浮按钮弹出的小菜单。内容按当前状态动态生成：
+ * 有译文时提供「重新翻译 / 切回原文或译文」，没有译文时只有「翻译」。
+ */
+function openFabMenu() {
+    closeFabMenu();
+    try {
+        navigator.vibrate?.(12);
+    } catch {
+        // 震动失败无所谓
+    }
+
+    const messageId = findLastAiMessageId(ctx.chat);
+    const message = messageId >= 0 ? ctx.chat[messageId] : null;
+    const state = message ? readTranslationState(message) : null;
+
+    const menu = document.createElement('div');
+    menu.id = MENU_ID;
+    menu.className = 'rt-menu';
+
+    const addItem = (label, onClick) => {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'rt-menu-item';
+        item.textContent = label;
+        item.addEventListener('click', () => {
+            closeFabMenu();
+            onClick();
+        });
+        menu.append(item);
+    };
+
+    if (state) {
+        addItem('重新翻译（调用 API）', () => {
+            void translateMessage(messageId, { force: true });
+        });
+        addItem(state.shown ? '回到原文' : '显示译文', () => {
+            void toggleLastTranslation();
+        });
+    } else {
+        addItem('翻译最新回复', () => {
+            void translateMessage(messageId);
+        });
+    }
+
+    addItem('打开扩展设置', () => {
+        openExtensionSettings();
+    });
+
+    document.body.append(menu);
+    positionFabMenu(menu);
+
+    // 点别处 / 按 Esc 关掉
+    setTimeout(() => {
+        document.addEventListener('pointerdown', onDocumentPointerDown, true);
+        document.addEventListener('keydown', onMenuKeyDown, true);
+    }, 0);
+}
+
+function positionFabMenu(menu) {
+    const fab = document.getElementById(FAB_ID);
+    const rect = fab?.getBoundingClientRect();
+    const width = menu.offsetWidth || 180;
+    const height = menu.offsetHeight || 120;
+
+    let right = rect ? window.innerWidth - rect.right : 14;
+    let bottom = rect ? window.innerHeight - rect.top + 8 : 200;
+
+    right = Math.min(Math.max(8, right), Math.max(8, window.innerWidth - width - 8));
+    if (bottom + height > window.innerHeight - 8) {
+        bottom = Math.max(8, window.innerHeight - height - 8);
+    }
+
+    menu.style.right = `${right}px`;
+    menu.style.bottom = `${bottom}px`;
+}
+
+function closeFabMenu() {
+    document.getElementById(MENU_ID)?.remove();
+    document.removeEventListener('pointerdown', onDocumentPointerDown, true);
+    document.removeEventListener('keydown', onMenuKeyDown, true);
+}
+
+function onDocumentPointerDown(event) {
+    const menu = document.getElementById(MENU_ID);
+    if (!menu) return;
+    if (menu.contains(/** @type {Node} */ (event.target))) return;
+    if (document.getElementById(FAB_ID)?.contains(/** @type {Node} */ (event.target))) return;
+    closeFabMenu();
+}
+
+function onMenuKeyDown(event) {
+    if (event.key === 'Escape') closeFabMenu();
+}
+
+/** 切一下最后一条 AI 回复的译文显示 */
+async function toggleLastTranslation() {
+    const messageId = findLastAiMessageId(ctx.chat);
+    if (messageId < 0) {
+        toast.info('当前聊天里没有 AI 回复');
+        return;
+    }
+    const message = ctx.chat[messageId];
+    const state = readTranslationState(message);
+    if (!state) {
+        toast.info('这条回复还没有译文');
+        return;
+    }
+    setTranslationVisible(message, !state.shown);
+    await ctx.updateMessageBlock(messageId, message);
+    await ctx.saveChat();
+    setStatus(state.shown ? '已回到原文（译文还在）' : '已显示译文');
+}
+
+/** 打开酒馆的扩展设置抽屉，并展开、定位到本扩展的面板 */
+function openExtensionSettings() {
+    const drawer = document.getElementById('extensions-settings-button');
+    const content = drawer?.querySelector('.drawer-content');
+    const isClosed = content?.classList.contains('closedDrawer') ?? true;
+
+    if (drawer && isClosed) {
+        // 用酒馆自己的开关，避免和它的状态管理打架
+        drawer.querySelector('.drawer-toggle')?.dispatchEvent(
+            new MouseEvent('click', { bubbles: true, cancelable: true }),
+        );
+    }
+
+    expandPanel();
+
+    setTimeout(() => {
+        const panel = document.getElementById(PANEL_ID);
+        try {
+            panel?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+        } catch {
+            // 某些 WebView 没有 scrollIntoView，忽略即可
+        }
+    }, 150);
 }
 
 // ---------------------------------------------------------------------------

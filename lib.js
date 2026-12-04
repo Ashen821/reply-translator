@@ -545,6 +545,37 @@ export function describeEmptyCompletion(data) {
 // ---------------------------------------------------------------------------
 
 /**
+ * 读一条消息上缓存的译文状态。
+ *
+ * 译文会一直留在消息上（`extra.rt_translation`），切换原文/译文只是改显示，
+ * 所以来回切不需要重新调用 API。
+ *
+ * 原文被编辑过就认为缓存作废，返回 null。
+ * @param {any} message
+ * @returns {{mode: 'display'|'rewrite', original: string, translation: string, shown: boolean} | null}
+ */
+export function readTranslationState(message) {
+    const extra = message?.extra;
+    if (!extra || typeof extra !== 'object') return null;
+
+    const translation = extra.rt_translation;
+    if (typeof translation !== 'string' || !translation) return null;
+
+    const mode = extra.rt_mode === 'rewrite' ? 'rewrite' : 'display';
+    const original = typeof extra.rt_original === 'string' ? extra.rt_original : '';
+    const current = String(message.mes ?? '');
+
+    if (mode === 'display') {
+        if (original && current !== original) return null;
+        return { mode, original: original || current, translation, shown: Boolean(extra.display_text) };
+    }
+
+    // rewrite 模式：mes 只会在「原文」和「译文」两种状态之间切换
+    if (current !== translation && original && current !== original) return null;
+    return { mode, original: original || current, translation, shown: current === translation };
+}
+
+/**
  * 找最后一条 AI 消息的下标：跳过用户消息、空消息。
  * @param {any[]} chat
  * @returns {number} 找不到返回 -1
