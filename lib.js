@@ -154,16 +154,73 @@ export function validateApiConfig(api) {
 // 提示词组装
 // ---------------------------------------------------------------------------
 
+/** Markdown 表格的分隔行，例如 `| :--- | :--- | :--- |` */
+const TABLE_SEPARATOR = /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/;
+
+/** 表头行里会出现的字样 */
+const TABLE_HEADER_WORDS = /原文|译名|译法|变体|分类|备注/;
+
 /**
- * 把术语表原始文本切成条目：按行切，忽略空行和 # 开头的注释行。
+ * 去掉 Markdown 的强调标记，术语表里的 **粗体** 不该进提示词。
+ * @param {string} value
+ * @returns {string}
+ */
+function stripEmphasis(value) {
+    return String(value ?? '')
+        .replace(/\*\*/g, '')
+        .replace(/`/g, '')
+        .trim();
+}
+
+/**
+ * 把术语表原始文本切成条目。
+ *
+ * 支持两种写法，可以混用：
+ *   1. 纯文本：每行一条 `原文 => 译文`
+ *   2. Markdown 表格：`| 原文 | 译文 | 备注 |`，从聊天里直接粘过来的那种表格
+ *
+ * 表格里会被自动丢掉的行：分隔线（|---|---|）、表头、以及第二列为空的分类行
+ * （比如 `| **【主角团与专属伴宠】** | | |`）。
+ * 第三列如果有内容，会作为说明拼在译文后面。
+ *
+ * 空行和 # 开头的行一律忽略。
  * @param {unknown} raw
  * @returns {string[]}
  */
 export function normalizeGlossary(raw) {
-    return String(raw ?? '')
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line && !line.startsWith('#'));
+    /** @type {string[]} */
+    const terms = [];
+
+    for (const rawLine of String(raw ?? '').split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line.startsWith('#')) continue;
+
+        if (!line.includes('|')) {
+            terms.push(line);
+            continue;
+        }
+
+        if (TABLE_SEPARATOR.test(line)) continue;
+
+        const cells = line
+            .replace(/^\|/, '')
+            .replace(/\|$/, '')
+            .split('|')
+            .map(stripEmphasis);
+
+        const source = cells[0] ?? '';
+        const target = cells[1] ?? '';
+        // 分类行：只有第一格有字
+        if (!source || !target) continue;
+        // 表头行：两格都是「原文 / 译名 / 分类」这类字样
+        if (TABLE_HEADER_WORDS.test(source) && TABLE_HEADER_WORDS.test(target)) continue;
+
+        const note = cells[2] ?? '';
+        terms.push(note ? `${source} => ${target}（${note}）` : `${source} => ${target}`);
+    }
+
+    return terms;
 }
 
 /**
@@ -172,7 +229,7 @@ export function normalizeGlossary(raw) {
  */
 export function formatGlossary(terms) {
     return [
-        '术语表（原文 => 译文；命中时必须使用右侧译法，不要自行发挥）：',
+        '术语表（`原文 => 指定译名`；括号里是该词的用途或禁忌说明，只帮你理解语境，不要写进译文）：',
         ...terms.map((term) => `- ${term}`),
     ].join('\n');
 }
@@ -361,6 +418,35 @@ export function extractErrorMessage(data) {
     if (text) return text;
     if (typeof data.message === 'string') return data.message;
     return '';
+}
+
+/**
+ * 模型返回了 200 但正文是空的——这几乎总是这几种原因之一，
+ * 这里把能看出来的线索直接写成中文，免得用户对着「空内容」发呆。
+ * @param {any} data
+ * @returns {string} 多行说明，第一行是结论
+ */
+export function describeEmptyCompletion(data) {
+    const choice = data && typeof data === 'object' ? data.choices?.[0] : undefined;
+    const finishReason = String(choice?.finish_reason ?? '');
+    const hasReasoning = Boolean(choice?.message?.reasoning_content || data?.reasoning_content);
+    const keys = data && typeof data === 'object' ? Object.keys(data) : [];
+    const lines = ['模型返回了空内容'];
+
+    if (finishReason) lines.push(`· finish_reason=${finishReason}`);
+    if (finishReason === 'length') {
+        lines.push('· 输出被「最大输出」截断了：把 max_tokens 调大（思考型模型尤其容易被截断）');
+    }
+    if (hasReasoning) {
+        lines.push('· 返回里只有思考内容 reasoning_content，正文为空：换 deepseek-chat 这类非思考模型试试');
+    }
+    if (!keys.includes('choices')) {
+        lines.push(`· 返回里没有 choices 字段，实际字段是：${keys.join(', ') || '(空对象)'}`);
+    }
+    if (lines.length === 1) {
+        lines.push('· 返回结构和预期不符，请看下面「诊断」里的原始内容');
+    }
+    return lines.join('\n');
 }
 
 // ---------------------------------------------------------------------------

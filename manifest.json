@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "local",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "hooks": {
         "activate": "activate"
     }

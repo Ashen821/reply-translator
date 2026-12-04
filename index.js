@@ -17,12 +17,14 @@ import {
     buildUserContent,
     clampNumber,
     collectContextBlocks,
+    describeEmptyCompletion,
     extractCompletionText,
     extractErrorMessage,
     findLastAiMessageId,
     formatDuration,
     isErrorCompletion,
     normalizeBaseUrl,
+    normalizeGlossary,
     normalizeSettings,
     splitIntoChunks,
     validateApiConfig,
@@ -44,6 +46,8 @@ let abortController = null;
 let elapsedTimer = 0;
 let startedAt = 0;
 let progressText = '';
+/** 最近一次失败的原始返回，只放在内存里，不写进设置 */
+let lastRawResponse = '';
 
 const toast = {
     success: (msg) => (globalThis.toastr?.success?.(msg) ?? console.log(LOG, msg)),
@@ -78,6 +82,21 @@ function debounce(fn, wait = 400) {
         clearTimeout(timer);
         timer = setTimeout(fn, wait);
     };
+}
+
+/**
+ * 多行说明压成一行，便于放进 toast / 状态栏。
+ * @param {unknown} value
+ * @param {number} limit
+ * @returns {string}
+ */
+function flattenMessage(value, limit = 180) {
+    const text = String(value ?? '')
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .join(' · ');
+    return text.length > limit ? `${text.slice(0, limit)}…` : text;
 }
 
 // ---------------------------------------------------------------------------
@@ -154,26 +173,37 @@ async function requestCompletion({ systemPrompt, userContent, signal, maxTokens,
 
     const raw = await response.text();
     if (!response.ok) {
-        throw new Error(`接口返回 HTTP ${response.status}：${truncate(raw, 300)}`);
+        throw attachRaw(new Error(`接口返回 HTTP ${response.status}：${truncate(raw, 300)}`), raw);
     }
 
     let data;
     try {
         data = JSON.parse(raw);
     } catch {
-        throw new Error(`接口返回的不是 JSON：${truncate(raw, 300)}`);
+        throw attachRaw(new Error(`接口返回的不是 JSON：${truncate(raw, 300)}`), raw);
     }
 
     if (isErrorCompletion(data)) {
         const detail = extractErrorMessage(data);
-        throw new Error(detail || '生成失败，宿主没有返回错误详情');
+        throw attachRaw(new Error(detail || '生成失败，宿主没有返回错误详情'), data);
     }
 
     const text = extractCompletionText(data).trim();
     if (!text) {
-        throw new Error('模型返回了空内容');
+        throw attachRaw(new Error(describeEmptyCompletion(data)), data);
     }
     return text;
+}
+
+/**
+ * 把原始返回挂到错误上，好让面板里的「诊断」能显示出来。
+ * @param {Error} error
+ * @param {unknown} raw
+ * @returns {Error}
+ */
+function attachRaw(error, raw) {
+    error.rawResponse = raw;
+    return error;
 }
 
 // ---------------------------------------------------------------------------
@@ -266,8 +296,9 @@ async function translateMessage(messageId, { force = false } = {}) {
             setStatus('已取消');
             toast.info('已取消翻译');
         } else {
-            const detail = truncate(error?.message ?? error, 300);
             console.error(LOG, '翻译失败', error);
+            publishRawResponse(error?.rawResponse);
+            const detail = flattenMessage(error?.message ?? error);
             setStatus(`失败：${detail}`);
             toast.error(`翻译失败：${detail}`);
         }
@@ -512,8 +543,9 @@ function panelMarkup() {
 
         <div class="rt-section">
             <div class="rt-section-title">术语表</div>
-            <textarea id="rt_glossary" class="text_pole rt-textarea" rows="4" placeholder="每行一条，原文 => 译文，例如：&#10;Astarion => 阿斯代伦&#10;Sneak Attack => 偷袭"></textarea>
-            <div class="rt-muted">空行和 # 开头的行会被忽略，内容会追加到每次请求的系统提示词里。</div>
+            <textarea id="rt_glossary" class="text_pole rt-textarea" rows="6" placeholder="两种写法都能用：&#10;1) 每行一条：Astarion => 阿斯代伦&#10;2) 直接粘表格：&#10;| Hornet | 霍妮特 | 维尔·苏斯王储 |&#10;| Adamantine | 精金 | 严禁译为秘银 |"></textarea>
+            <div id="rt_glossary_count" class="rt-muted"></div>
+            <div class="rt-muted">空行和 # 开头的行会忽略；表格的分隔线、表头、只有第一格的分类行会自动跳过。内容会追加到每次请求的系统提示词里。</div>
         </div>
 
         <div class="rt-section">
@@ -548,6 +580,16 @@ function panelMarkup() {
             <div class="rt-section-title">最近翻译</div>
             <div id="rt_history" class="rt-history"></div>
             <button id="rt_clear_history" type="button" class="menu_button rt-small">清空记录</button>
+        </div>
+
+        <div class="rt-section">
+            <div class="rt-section-title">诊断</div>
+            <div class="rt-muted">翻译或测试连接失败时，这里会留下最近一次的原始返回。排查问题时把里面的内容复制出来就行。</div>
+            <textarea id="rt_raw" class="text_pole rt-textarea" rows="5" readonly placeholder="（还没有记录）"></textarea>
+            <div class="rt-inline">
+                <button id="rt_copy_raw" type="button" class="menu_button rt-small">复制</button>
+                <button id="rt_clear_raw" type="button" class="menu_button rt-small">清空</button>
+            </div>
         </div>
     </div>
 </div>`;
@@ -600,6 +642,7 @@ function wirePanel() {
     });
     bindText('#rt_glossary', (value) => {
         settings().glossary = value;
+        updateGlossaryCount(value);
     });
 
     bindText('#rt_temperature', (value) => {
@@ -686,6 +729,27 @@ function wirePanel() {
         renderHistory();
         toast.success('已清空翻译记录');
     });
+
+    qs('#rt_clear_raw')?.addEventListener('click', () => {
+        lastRawResponse = '';
+        const box = qs('#rt_raw');
+        if (box) box.value = '';
+    });
+
+    qs('#rt_copy_raw')?.addEventListener('click', async () => {
+        const box = qs('#rt_raw');
+        const text = box?.value ?? lastRawResponse;
+        if (!text) {
+            toast.info('还没有可复制的诊断内容');
+            return;
+        }
+        try {
+            await navigator.clipboard.writeText(text);
+            toast.success('已复制诊断内容');
+        } catch {
+            toast.error('复制失败，可以长按输入框手动选中');
+        }
+    });
 }
 
 /** 把设置里的值回填到控件（只在挂载时调用一次，避免打断用户输入） */
@@ -704,6 +768,7 @@ function syncInputs() {
     set('#rt_chunk_chars', settings.api.chunkChars);
     set('#rt_glossary', settings.glossary);
     set('#rt_context_messages', settings.contextMessages);
+    updateGlossaryCount(settings.glossary);
 
     const mode = qs('#rt_apply_mode');
     if (mode) mode.value = settings.applyMode;
@@ -750,6 +815,28 @@ function setStatus(text) {
     if (element) element.textContent = text;
 }
 
+/**
+ * 术语表条数提示，顺带证明表格被正确解析了。
+ * @param {unknown} raw
+ */
+function updateGlossaryCount(raw) {
+    const element = qs('#rt_glossary_count');
+    if (!element) return;
+    const count = normalizeGlossary(raw).length;
+    element.textContent = count > 0 ? `已识别 ${count} 条术语` : '还没有术语';
+}
+
+/**
+ * 把原始返回写进「诊断」框，方便排查（也方便直接把内容发给我看）。
+ * @param {unknown} data
+ */
+function publishRawResponse(data) {
+    if (data === undefined || data === null || data === '') return;
+    lastRawResponse = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+    const box = qs('#rt_raw');
+    if (box) box.value = lastRawResponse;
+}
+
 function expandPanel() {
     const drawer = qs(`#${PANEL_ID} .inline-drawer`);
     if (!drawer) return;
@@ -771,13 +858,15 @@ async function testConnection() {
         const reply = await requestCompletion({
             systemPrompt: 'You are a connectivity test. Reply with exactly: OK',
             userContent: 'ping',
-            maxTokens: 16,
+            maxTokens: 128,
             temperature: 0,
         });
         setStatus(`连接正常：${truncate(reply, 60) || '(空回复)'}`);
         toast.success('连接正常');
     } catch (error) {
-        const detail = truncate(error?.message ?? error, 200);
+        console.error(LOG, '测试连接失败', error);
+        publishRawResponse(error?.rawResponse);
+        const detail = flattenMessage(error?.message ?? error, 200);
         setStatus(`连接失败：${detail}`);
         toast.error(`连接失败：${detail}`);
     }

@@ -11,6 +11,7 @@ import {
     buildUserContent,
     clampNumber,
     collectContextBlocks,
+    describeEmptyCompletion,
     extractCompletionText,
     extractErrorMessage,
     findLastAiMessageId,
@@ -22,6 +23,18 @@ import {
     splitIntoChunks,
     validateApiConfig,
 } from '../lib.js';
+
+/** 用户真实使用的术语表形态：带表头、分类行、备注列的 Markdown 表格 */
+const GLOSSARY_TABLE = [
+    '| 英文原文 / 常见变体 | 指定中文译名 / 译法 | 所属分类 / 备注 |',
+    '| :--- | :--- | :--- |',
+    '| **【主角团与专属伴宠】** | | |',
+    '| Hornet | 霍妮特 | 维尔·苏斯王储 / 银月公主 |',
+    '| Xiaomi | 小米 | 仅限霍妮特私下对米耶尔的昵称 |',
+    '| **【霍妮特的武器、防具与随身宝物】** | | |',
+    '| Adamantine / Adamantite | 精金 | 极度坚硬沉重的黑色/暗色稀有金属（**严禁译为秘银、金刚石或黑铁**） |',
+    '| Mithral / Mithril | 秘银 | 轻盈如羽、导魔性极佳的银白色稀有金属（**严禁译为精金或白银**） |',
+].join('\n');
 
 let failed = 0;
 let passed = 0;
@@ -137,6 +150,39 @@ test('术语表按行解析并忽略注释与空行', () => {
     assert.deepEqual(terms, ['A => 甲', 'B => 乙']);
 });
 
+test('术语表：Markdown 表格被正确拆成条目', () => {
+    const terms = normalizeGlossary(GLOSSARY_TABLE);
+    assert.deepEqual(terms, [
+        'Hornet => 霍妮特（维尔·苏斯王储 / 银月公主）',
+        'Xiaomi => 小米（仅限霍妮特私下对米耶尔的昵称）',
+        'Adamantine / Adamantite => 精金（极度坚硬沉重的黑色/暗色稀有金属（严禁译为秘银、金刚石或黑铁））',
+        'Mithral / Mithril => 秘银（轻盈如羽、导魔性极佳的银白色稀有金属（严禁译为精金或白银））',
+    ]);
+});
+
+test('术语表：表格的表头、分隔线、分类行都不进条目', () => {
+    const terms = normalizeGlossary(GLOSSARY_TABLE);
+    const joined = terms.join('\n');
+    assert.equal(terms.length, 4);
+    assert.ok(!joined.includes('|---'), '分隔线漏进来了');
+    assert.ok(!joined.includes('英文原文'), '表头漏进来了');
+    assert.ok(!joined.includes('主角团与专属伴宠'), '分类行漏进来了');
+});
+
+test('术语表：表格里的 ** 强调标记被去掉', () => {
+    const terms = normalizeGlossary(GLOSSARY_TABLE);
+    assert.ok(!terms.join('').includes('**'));
+});
+
+test('术语表：纯文本和表格可以混用', () => {
+    const terms = normalizeGlossary('Sneak Attack => 偷袭\n| A | 甲 | 备注 |');
+    assert.deepEqual(terms, ['Sneak Attack => 偷袭', 'A => 甲（备注）']);
+});
+
+test('术语表：只有一列的表格行被当成分类行丢掉', () => {
+    assert.deepEqual(normalizeGlossary('| 只有一格 |\n'), []);
+});
+
 test('系统提示词包含预设正文、术语表与通用规则', () => {
     const prompt = buildSystemPrompt({ system: '把英文翻成中文。' }, 'Astarion => 阿斯代伦');
     assert.ok(prompt.includes('把英文翻成中文。'));
@@ -200,6 +246,39 @@ test('提取错误信息', () => {
         extractErrorMessage({ id: 'tauritavern-error-1', choices: [{ message: { content: '上游 401' } }] }),
         '上游 401',
     );
+});
+
+console.log('\n空内容的诊断');
+
+test('finish_reason=length 时提示调大 max_tokens', () => {
+    const text = describeEmptyCompletion({
+        id: 'x',
+        choices: [{ message: { content: '' }, finish_reason: 'length' }],
+    });
+    assert.ok(text.startsWith('模型返回了空内容'));
+    assert.ok(text.includes('length'));
+    assert.ok(text.includes('max_tokens'));
+});
+
+test('只有 reasoning_content 时提示换非思考模型', () => {
+    const text = describeEmptyCompletion({
+        id: 'x',
+        choices: [{ message: { content: '', reasoning_content: '让我想想…' }, finish_reason: 'stop' }],
+    });
+    assert.ok(text.includes('reasoning_content'));
+    assert.ok(text.includes('deepseek-chat'));
+});
+
+test('没有 choices 字段时把实际字段列出来', () => {
+    const text = describeEmptyCompletion({ code: 'invalid_api_key', message: 'bad key' });
+    assert.ok(text.includes('choices'));
+    assert.ok(text.includes('code'));
+});
+
+test('空对象也说明白', () => {
+    const text = describeEmptyCompletion({});
+    assert.ok(text.startsWith('模型返回了空内容'));
+    assert.ok(text.includes('(空对象)'));
 });
 
 console.log('\n聊天记录');
