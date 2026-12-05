@@ -11,6 +11,7 @@
  */
 
 import {
+    API_MODE,
     EXT_NAME,
     HISTORY_LIMIT,
     buildSystemPrompt,
@@ -24,10 +25,13 @@ import {
     formatDuration,
     isErrorCompletion,
     maskProtected,
+    normalizeApiMode,
     normalizeBaseUrl,
     normalizeGlossary,
+    normalizeReasoningLevel,
     normalizeSettings,
     readTranslationState,
+    resolveReasoningForModel,
     restoreProtected,
     splitIntoChunks,
     validateApiConfig,
@@ -127,12 +131,227 @@ function getActivePreset(settings = getSettings()) {
 }
 
 // ---------------------------------------------------------------------------
-// 网络：借宿主的 chat-completions 代理
+// 网络：两种通道
+//   1. host   —— 直接借酒馆当前选中的主 API（generateRaw 走的就是这条线，
+//                Vertex / Google / 任意已配好的连接都自动生效，无需再填 Key）
+//   2. custom —— 借宿主的 chat-completions 代理，用用户自己填的 base URL 和 key
 // ---------------------------------------------------------------------------
 
 /**
- * 发一次 chat completion。用 custom 源 + reverse_proxy 携带用户自己的 base URL 和 key，
- * 这样不需要改动酒馆的「连接」配置，也不用担心 WebView 的 CORS。
+ * 取宿主的 generateRaw。它是酒馆官方的「用当前主 API 生成一段文本」入口，
+ * 会把当前连接、模型、代理、Vertex 凭证全部沿用上。
+ * @returns {((options: any) => Promise<any>) | null}
+ */
+function getHostGenerator() {
+    const fn =
+        ctx?.generateRaw ??
+        globalThis.SillyTavern?.getContext?.()?.generateRaw ??
+        null;
+    return typeof fn === 'function' ? fn : null;
+}
+
+/** 当前主 API 的可读描述，用于状态栏和面板提示 */
+function describeHostConnection() {
+    try {
+        const host = globalThis.SillyTavern?.getContext?.() ?? ctx ?? {};
+        const source = host.oai_settings?.chat_completion_source;
+        const model = host.getChatCompletionModel?.() ?? '';
+        const api = host.main_api ?? '';
+        const parts = [];
+        if (api) parts.push(String(api));
+        if (source) parts.push(String(source));
+        if (model) parts.push(String(model));
+        return parts.join(' / ');
+    } catch {
+        return '';
+    }
+}
+
+/**
+ * 用酒馆当前的主 API 生成一次。
+ *
+ * 想「同一个连接、换个模型」时不能只传 model 参数——generateRaw 只认设置里的模型。
+ * 这里采用的做法是：临时把当前源的模型名换掉，发完立刻换回来。
+ * 连接方式、API 地址、Vertex 凭证、区域、项目全都不动，所以不会影响正常聊天。
+ *
+ * @param {{ systemPrompt: string, userContent: string, maxTokens?: number, temperature?: number, signal?: AbortSignal }} options
+ * @returns {Promise<string>}
+ */
+async function requestViaHost({ systemPrompt, userContent, maxTokens, temperature, signal }) {
+    const generateRaw = getHostGenerator();
+    if (!generateRaw) {
+        throw new Error(
+            '当前宿主没有提供 generateRaw，无法沿用主 API。请把「连接方式」改成「自己填 API 地址」，或在酒馆设置里更新版本。',
+        );
+    }
+
+    if (signal?.aborted) {
+        const aborted = new Error('已取消');
+        aborted.name = 'AbortError';
+        throw aborted;
+    }
+
+    const settings = getSettings();
+    const options = {
+        systemPrompt,
+        prompt: userContent,
+        // 让译文尽可能完整：温度压低，减少自由发挥
+        temperature: clampNumber(temperature ?? settings.api.temperature, 0, 2, 0.3),
+    };
+
+    // 不同宿主的参数名不完全一致，只在明确需要时才传，避免把托管方不认识的字段带过去
+    const limit = Math.round(clampNumber(maxTokens ?? settings.api.maxTokens, 1, 32000, 4096));
+    if (limit > 0) options.responseLength = limit;
+
+    // 临时换模型：只动「当前源的模型名」这一个字段，连接和凭证一律不碰
+    const override = String(settings.api.hostModel ?? '').trim();
+    const targetModel = override || getHostModel();
+
+    // 翻译用的思考强度：留空就跟随聊天，填了就临时压/抬一档
+    const reasoningPlan = resolveReasoningForModel(settings.api.hostReasoning, targetModel);
+
+    const restoreModel = override ? applyTemporaryModel(targetModel) : null;
+    const restoreReasoning = reasoningPlan.level
+        ? applyTemporaryReasoning(reasoningPlan.level)
+        : null;
+
+    let result;
+    try {
+        result = await generateRaw(options);
+    } catch (error) {
+        if (signal?.aborted) {
+            const aborted = new Error('已取消');
+            aborted.name = 'AbortError';
+            throw aborted;
+        }
+        throw attachRaw(new Error(`主 API 调用失败：${flattenMessage(error?.message ?? error)}`), error);
+    } finally {
+        // 无论成功失败都要换回来，否则会把聊天用的模型和强度改掉
+        restoreReasoning?.();
+        restoreModel?.();
+    }
+
+    // generateRaw 正常返回字符串；部分版本会返回 { content } 之类的结构
+    const text =
+        typeof result === 'string'
+            ? result
+            : extractCompletionText(result) || String(result?.content ?? result?.text ?? '');
+
+    const trimmed = String(text ?? '').trim();
+    if (!trimmed) {
+        throw attachRaw(new Error('主 API 返回了空内容。可以在酒馆的连接设置里确认模型是否可用。'), result);
+    }
+    return trimmed;
+}
+
+/**
+ * 临时把当前连接源的模型名改成指定值，返回一个「换回去」的函数。
+ * 只改内存里的设置对象，不写盘、不动其他字段；失败时静默跳过，
+ * 让请求照常按原模型发出，而不是把整次翻译搞崩。
+ *
+ * @param {string} model 目标模型名
+ * @returns {(() => void) | null}
+ */
+function applyTemporaryModel(model) {
+    try {
+        const host = globalThis.SillyTavern?.getContext?.() ?? ctx ?? {};
+        const settings = host.oai_settings;
+        if (!settings || typeof settings !== 'object') return null;
+
+        const source = String(settings.chat_completion_source ?? '');
+        if (!source) return null;
+
+        // 每个来源的模型字段名不一样，例如 vertexai -> vertexai_model
+        const key = `${source}_model`;
+        const hasKey = Object.hasOwn(settings, key) || key in settings;
+        if (!hasKey) return null;
+
+        const previous = settings[key];
+        if (previous === model) return null;
+
+        settings[key] = model;
+
+        // 切回去之后要让界面上的模型下拉框也跟着回位
+        return () => {
+            settings[key] = previous;
+            try {
+                const selector = host.SETTINGS_TO_UPDATE?.[key];
+                if (Array.isArray(selector) && selector[0]) {
+                    const element = document.querySelector(selector[0]);
+                    if (element && 'value' in element) element.value = String(previous ?? '');
+                }
+            } catch {
+                // 界面没刷新不影响功能
+            }
+        };
+    } catch {
+        return null;
+    }
+}
+
+/** 当前主 API 用的是什么模型（读取当前源的模型字段） */
+function getHostModel() {
+    try {
+        const host = globalThis.SillyTavern?.getContext?.() ?? ctx ?? {};
+        const settings = host.oai_settings;
+        if (!settings) return '';
+        const source = String(settings.chat_completion_source ?? '');
+        if (source && settings[`${source}_model`]) return String(settings[`${source}_model`]);
+        return String(host.getChatCompletionModel?.() ?? '');
+    } catch {
+        return '';
+    }
+}
+
+/** 当前主 API 的思考强度设置 */
+function getHostReasoning() {
+    try {
+        const host = globalThis.SillyTavern?.getContext?.() ?? ctx ?? {};
+        return String(host.oai_settings?.reasoning_effort ?? '');
+    } catch {
+        return '';
+    }
+}
+
+/**
+ * 临时把思考强度改成指定档位，返回一个「换回去」的函数。
+ *
+ * 和改模型同理：只动 reasoning_effort 这一个内存字段，不写盘、不碰其他设置，
+ * 发完立刻还原，所以不会影响正常聊天。
+ * @param {string} level 已经过 resolveReasoningForModel 处理的档位
+ * @returns {(() => void) | null}
+ */
+function applyTemporaryReasoning(level) {
+    try {
+        const host = globalThis.SillyTavern?.getContext?.() ?? ctx ?? {};
+        const settings = host.oai_settings;
+        if (!settings || typeof settings !== 'object') return null;
+
+        const previous = settings.reasoning_effort;
+        if (previous === level) return null;
+
+        settings.reasoning_effort = level;
+
+        return () => {
+            settings.reasoning_effort = previous;
+            try {
+                const element = document.querySelector('#openai_reasoning_effort');
+                if (element && 'value' in element) element.value = String(previous ?? '');
+            } catch {
+                // 界面没刷新不影响功能
+            }
+        };
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 发一次 chat completion。
+ *
+ * host 模式：交给酒馆的 generateRaw，天然沿用主 API（含 Vertex 凭证）。
+ * custom 模式：用 custom 源 + reverse_proxy 携带用户自己的 base URL 和 key，
+ *              这样不需要改动酒馆的「连接」配置，也不用担心 WebView 的 CORS。
  *
  * @param {{
  *   systemPrompt: string,
@@ -145,12 +364,16 @@ function getActivePreset(settings = getSettings()) {
  */
 async function requestCompletion({ systemPrompt, userContent, signal, maxTokens, temperature }) {
     const settings = getSettings();
-    const baseUrl = normalizeBaseUrl(settings.api.baseUrl);
-
     const errors = validateApiConfig(settings.api);
     if (errors.length > 0) {
         throw new Error(errors.join('；'));
     }
+
+    if (normalizeApiMode(settings.api.mode) === API_MODE.HOST) {
+        return requestViaHost({ systemPrompt, userContent, maxTokens, temperature, signal });
+    }
+
+    const baseUrl = normalizeBaseUrl(settings.api.baseUrl);
 
     const payload = {
         chat_completion_source: 'custom',
@@ -547,17 +770,49 @@ function panelMarkup() {
         <div class="rt-section">
             <div class="rt-section-title">接口</div>
             <label class="rt-field">
-                <span>API 地址</span>
-                <input id="rt_base_url" class="text_pole" type="text" placeholder="https://api.example.com/v1" />
+                <span>连接方式</span>
+                <select id="rt_api_mode" class="text_pole">
+                    <option value="host">沿用酒馆主 API（推荐，当前用什么就用什么）</option>
+                    <option value="custom">自己填地址和 Key（独立通道）</option>
+                </select>
             </label>
-            <label class="rt-field">
-                <span>API Key</span>
-                <input id="rt_api_key" class="text_pole" type="password" placeholder="sk-..." autocomplete="off" />
+            <div class="rt-muted" id="rt_host_hint"></div>
+
+            <label class="rt-field" id="rt_host_model_row">
+                <span>翻译用模型</span>
+                <input id="rt_host_model" class="text_pole" type="text" placeholder="留空 = 和聊天用同一个模型" />
             </label>
-            <label class="rt-field">
-                <span>模型</span>
-                <input id="rt_model" class="text_pole" type="text" placeholder="gpt-4o-mini" />
+            <div class="rt-muted" id="rt_host_model_hint"></div>
+
+            <label class="rt-field" id="rt_host_reasoning_row">
+                <span>翻译用思考强度</span>
+                <select id="rt_host_reasoning" class="text_pole">
+                    <option value="">跟随聊天（不单独设置）</option>
+                    <option value="auto">自动（交给模型判断）</option>
+                    <option value="min">最小 / 关闭思考</option>
+                    <option value="low">低</option>
+                    <option value="medium">中</option>
+                    <option value="high">高</option>
+                    <option value="max">最大</option>
+                </select>
             </label>
+            <div class="rt-muted" id="rt_host_reasoning_hint"></div>
+
+            <div id="rt_custom_fields">
+                <label class="rt-field">
+                    <span>API 地址</span>
+                    <input id="rt_base_url" class="text_pole" type="text" placeholder="https://api.example.com/v1" />
+                </label>
+                <label class="rt-field">
+                    <span>API Key</span>
+                    <input id="rt_api_key" class="text_pole" type="password" placeholder="sk-..." autocomplete="off" />
+                </label>
+                <label class="rt-field">
+                    <span>模型</span>
+                    <input id="rt_model" class="text_pole" type="text" placeholder="gpt-4o-mini" />
+                </label>
+            </div>
+
             <div class="rt-inline">
                 <label class="rt-field rt-field-mini">
                     <span>温度</span>
@@ -583,7 +838,7 @@ function panelMarkup() {
             <div class="rt-muted">状态栏、前端渲染这类内容必须开着保护，否则模型会把标签当正文改写，显示成一堆代码。</div>
             <div class="rt-inline">
                 <button id="rt_test_connection" type="button" class="menu_button">测试连接</button>
-                <span class="rt-muted">第一次会让 App 弹窗询问是否允许访问该域名，同意即可。</span>
+                <span class="rt-muted" id="rt_test_hint"></span>
             </div>
         </div>
 
@@ -688,6 +943,18 @@ function wirePanel() {
         });
     };
 
+    bindText('#rt_api_mode', (value) => {
+        settings().api.mode = normalizeApiMode(value);
+        syncApiModeUi();
+    });
+    bindText('#rt_host_model', (value) => {
+        settings().api.hostModel = value;
+        syncApiModeUi();
+    });
+    bindText('#rt_host_reasoning', (value) => {
+        settings().api.hostReasoning = normalizeReasoningLevel(value);
+        syncApiModeUi();
+    });
     bindText('#rt_base_url', (value) => {
         settings().api.baseUrl = value;
     });
@@ -829,6 +1096,9 @@ function syncInputs() {
         if (element && 'value' in element) element.value = String(value ?? '');
     };
 
+    set('#rt_api_mode', normalizeApiMode(settings.api.mode));
+    set('#rt_host_model', settings.api.hostModel);
+    set('#rt_host_reasoning', settings.api.hostReasoning);
     set('#rt_base_url', settings.api.baseUrl);
     set('#rt_api_key', settings.api.apiKey);
     set('#rt_model', settings.api.model);
@@ -852,6 +1122,90 @@ function syncInputs() {
     if (protectToggle instanceof HTMLInputElement) protectToggle.checked = settings.protectCode;
 
     syncPresetEditor();
+    syncApiModeUi();
+}
+
+/**
+ * 按「连接方式」显示/隐藏字段，并把当前主 API 是什么写在提示里，
+ * 免得用户改完不知道到底在用哪条线。
+ */
+function syncApiModeUi() {
+    const settings = getSettings();
+    const isHost = normalizeApiMode(settings.api.mode) === API_MODE.HOST;
+
+    const customFields = qs('#rt_custom_fields');
+    if (customFields) customFields.hidden = isHost;
+
+    // 「翻译用模型」只有沿用主 API 时才有意义
+    const modelRow = qs('#rt_host_model_row');
+    if (modelRow) modelRow.hidden = !isHost;
+
+    const reasoningRow = qs('#rt_host_reasoning_row');
+    if (reasoningRow) reasoningRow.hidden = !isHost;
+
+    const hostModelHint = qs('#rt_host_model_hint');
+    if (hostModelHint) {
+        hostModelHint.hidden = !isHost;
+        if (isHost) {
+            const current = getHostModel();
+            const override = String(settings.api.hostModel ?? '').trim();
+            if (!override) {
+                hostModelHint.textContent = current
+                    ? `留空时跟聊天用同一个模型（现在是 ${current}）。想换个便宜/快的模型只干翻译，就在上面填名字。`
+                    : '留空时跟聊天用同一个模型。想换个便宜/快的模型只干翻译，就在上面填名字。';
+            } else {
+                hostModelHint.textContent = `翻译固定用 ${override}，聊天仍然是原来的${current ? ` ${current}` : '模型'}；连接、API 地址、Vertex 凭证都不用改。模型名要跟服务商提供的写法完全一致。`;
+            }
+        }
+    }
+
+    const reasoningHint = qs('#rt_host_reasoning_hint');
+    if (reasoningHint) {
+        reasoningHint.hidden = !isHost;
+        if (isHost) {
+            const chosen = String(settings.api.hostReasoning ?? '');
+            const targetModel = String(settings.api.hostModel ?? '').trim() || getHostModel();
+            const plan = resolveReasoningForModel(chosen, targetModel);
+
+            if (!chosen) {
+                const hostLevel = getHostReasoning();
+                reasoningHint.textContent = hostLevel
+                    ? `留空时跟随聊天的思考强度（现在是「${hostLevel}」）。翻译想省点，可以单独设成「低」。`
+                    : '留空时跟随聊天的思考强度。翻译想省点，可以单独设成「低」。';
+            } else {
+                const labelMap = {
+                    auto: '自动',
+                    min: '最小 / 关闭思考',
+                    low: '低',
+                    medium: '中',
+                    high: '高',
+                    max: '最大',
+                };
+                let text = `翻译用「${labelMap[plan.level] ?? plan.level}」，聊天不受影响。`;
+                if (plan.note) text += ` ${plan.note}`;
+                reasoningHint.textContent = text;
+            }
+        }
+    }
+
+    const hostHint = qs('#rt_host_hint');
+    if (hostHint) {
+        if (isHost) {
+            const desc = describeHostConnection();
+            hostHint.textContent = desc
+                ? `正在沿用酒馆当前的主 API：${desc}。翻译请求和聊天走同一条连接，Vertex 的服务账号配置会自动带上，不需要再填 Key。`
+                : '正在沿用酒馆当前的主 API。翻译请求和聊天走同一条连接，Vertex 的服务账号配置会自动带上，不需要再填 Key。';
+        } else {
+            hostHint.textContent = '使用下面单独填写的地址和 Key，和酒馆的「连接」设置互不影响。';
+        }
+    }
+
+    const testHint = qs('#rt_test_hint');
+    if (testHint) {
+        testHint.textContent = isHost
+            ? '测的就是主 API（会按上面的「翻译用模型」发），能正常聊天一般就能正常翻译。'
+            : '第一次会让 App 弹窗询问是否允许访问该域名，同意即可。';
+    }
 }
 
 function syncPresetEditor() {

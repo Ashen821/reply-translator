@@ -145,9 +145,105 @@ export const DEFAULT_PRESETS = [
     },
 ];
 
+/**
+ * 连接方式：
+ *   host   = 直接用酒馆当前选中的主 API（Vertex / Google / 其它任何配好的连接都自动沿用）
+ *   custom = 自己填地址和 Key，走独立通道
+ */
+export const API_MODE = {
+    HOST: 'host',
+    CUSTOM: 'custom',
+};
+
+/**
+ * 把任意输入归一成合法连接方式，非法值回落到 host。
+ * @param {unknown} raw
+ * @returns {'host'|'custom'}
+ */
+export function normalizeApiMode(raw) {
+    return String(raw ?? '').trim().toLowerCase() === API_MODE.CUSTOM ? API_MODE.CUSTOM : API_MODE.HOST;
+}
+
+/** 可用的思考强度档位（和酒馆 reasoning_effort 的取值一致） */
+export const REASONING_LEVELS = ['auto', 'min', 'low', 'medium', 'high', 'max'];
+
+/**
+ * 归一化思考强度。空值表示「跟聊天保持一致」。
+ * @param {unknown} raw
+ * @returns {string} '' 或 REASONING_LEVELS 里的一个
+ */
+export function normalizeReasoningLevel(raw) {
+    const value = String(raw ?? '').trim().toLowerCase();
+    return REASONING_LEVELS.includes(value) ? value : '';
+}
+
+/**
+ * 判断模型是不是 Gemini 4 系。
+ *
+ * 4 系在思考强度上的限制和别的模型不一样：只认 low / medium / high，
+ * 发 minimal 或者老的「思考预算」数字，Vertex 会直接返回 400。
+ * @param {unknown} model
+ * @returns {boolean}
+ */
+export function isGemini4(model) {
+    return /gemini[-_]?4/i.test(String(model ?? ''));
+}
+
+/**
+ * 把用户选的档位换算成这个模型实际能接受的档位。
+ *
+ * 目前只处理 Gemini 4：min / auto 之外一律夹到 low~high 区间，
+ * min 映射成 low（4 系没有更低的档），避免直接 400。
+ * @param {string} level 已归一化的档位，空串表示跟随聊天
+ * @param {unknown} model 目标模型名
+ * @returns {{ level: string, adjusted: boolean, note: string }}
+ */
+export function resolveReasoningForModel(level, model) {
+    const normalized = normalizeReasoningLevel(level);
+    if (!normalized) {
+        return { level: '', adjusted: false, note: '' };
+    }
+
+    if (!isGemini4(model)) {
+        return { level: normalized, adjusted: false, note: '' };
+    }
+
+    if (normalized === 'auto') {
+        return { level: 'auto', adjusted: false, note: '' };
+    }
+
+    if (normalized === 'min') {
+        return {
+            level: 'low',
+            adjusted: true,
+            note: 'Gemini 4 没有「最小」档，已自动按「低」发送。',
+        };
+    }
+
+    if (normalized === 'max') {
+        return {
+            level: 'high',
+            adjusted: true,
+            note: 'Gemini 4 最高只有「高」档，已自动按「高」发送。',
+        };
+    }
+
+    return { level: normalized, adjusted: false, note: '' };
+}
+
 /** 默认设置。注意：这是一份模板，使用前必须深拷贝。 */
 export const DEFAULT_SETTINGS = {
     api: {
+        /** host = 沿用酒馆主 API；custom = 独立填写 */
+        mode: API_MODE.HOST,
+        /** host 模式下单独指定翻译用模型，留空 = 跟聊天用同一个 */
+        hostModel: '',
+        /**
+         * host 模式下翻译用的思考强度，留空 = 跟聊天用同一个。
+         * 取值：auto / min / low / medium / high / max
+         * 注意 Gemini 4 系只认 low/medium/high，填 min 会被上游拒绝。
+         */
+        hostReasoning: '',
         baseUrl: '',
         apiKey: '',
         model: '',
@@ -219,10 +315,16 @@ export function normalizeBaseUrl(raw) {
 }
 
 /**
- * @param {{ baseUrl?: string, model?: string }} api
+ * 校验 API 配置。连接方式为 host（沿用主 API）时不校验地址和模型——
+ * 那些由酒馆的连接设置负责，扩展这层没必要重复拦一次。
+ * @param {{ baseUrl?: string, model?: string, mode?: string }} api
  * @returns {string[]} 空数组表示配置可用
  */
 export function validateApiConfig(api) {
+    if (normalizeApiMode(api?.mode) === API_MODE.HOST) {
+        return [];
+    }
+
     const errors = [];
     const baseUrl = normalizeBaseUrl(api?.baseUrl);
     if (!baseUrl) {
@@ -636,6 +738,9 @@ export function normalizeSettings(raw) {
 
     const api = source.api && typeof source.api === 'object' ? source.api : {};
     settings.api = {
+        mode: normalizeApiMode(api.mode ?? defaults.api.mode),
+        hostModel: String(api.hostModel ?? defaults.api.hostModel).trim(),
+        hostReasoning: normalizeReasoningLevel(api.hostReasoning),
         baseUrl: String(api.baseUrl ?? defaults.api.baseUrl).trim(),
         apiKey: String(api.apiKey ?? defaults.api.apiKey),
         model: String(api.model ?? defaults.api.model).trim(),

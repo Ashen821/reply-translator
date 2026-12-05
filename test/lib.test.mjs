@@ -17,8 +17,12 @@ import {
     findLastAiMessageId,
     formatDuration,
     isErrorCompletion,
+    isGemini4,
     maskProtected,
+    normalizeApiMode,
     normalizeBaseUrl,
+    normalizeReasoningLevel,
+    resolveReasoningForModel,
     normalizeGlossary,
     normalizeSettings,
     readTranslationState,
@@ -78,17 +82,34 @@ test('空值返回空串', () => {
 
 console.log('\nvalidateApiConfig');
 
-test('缺地址和模型时各报一条', () => {
-    const errors = validateApiConfig({ baseUrl: '', model: '' });
+test('host 模式不校验地址和模型（交给酒馆连接设置）', () => {
+    assert.deepEqual(validateApiConfig({ mode: 'host', baseUrl: '', model: '' }), []);
+});
+
+test('custom 模式缺地址和模型时各报一条', () => {
+    const errors = validateApiConfig({ mode: 'custom', baseUrl: '', model: '' });
     assert.equal(errors.length, 2);
 });
 
 test('合法配置无错误', () => {
-    assert.deepEqual(validateApiConfig({ baseUrl: 'https://x.test/v1', model: 'm' }), []);
+    assert.deepEqual(validateApiConfig({ mode: 'custom', baseUrl: 'https://x.test/v1', model: 'm' }), []);
 });
 
 test('非法地址被拦下', () => {
-    assert.equal(validateApiConfig({ baseUrl: 'http://', model: 'm' }).length, 1);
+    assert.equal(validateApiConfig({ mode: 'custom', baseUrl: 'http://', model: 'm' }).length, 1);
+});
+
+console.log('\nnormalizeApiMode');
+
+test('缺省与非法值都回落到 host', () => {
+    assert.equal(normalizeApiMode(undefined), 'host');
+    assert.equal(normalizeApiMode(''), 'host');
+    assert.equal(normalizeApiMode('whatever'), 'host');
+});
+
+test('custom 大小写不敏感且被识别', () => {
+    assert.equal(normalizeApiMode('custom'), 'custom');
+    assert.equal(normalizeApiMode('  CUSTOM '), 'custom');
 });
 
 console.log('\nclampNumber / formatDuration');
@@ -475,6 +496,94 @@ test('保护可以关掉，不分段可以打开', () => {
     const settings = normalizeSettings({ protectCode: false, noChunk: true });
     assert.equal(settings.protectCode, false);
     assert.equal(settings.noChunk, true);
+});
+
+test('连接方式默认沿用主 API', () => {
+    assert.equal(normalizeSettings(undefined).api.mode, 'host');
+    assert.equal(normalizeSettings({ api: {} }).api.mode, 'host');
+});
+
+test('连接方式能从设置里读回，非法值回落到 host', () => {
+    assert.equal(normalizeSettings({ api: { mode: 'custom' } }).api.mode, 'custom');
+    assert.equal(normalizeSettings({ api: { mode: 'nonsense' } }).api.mode, 'host');
+});
+
+test('旧版本设置没有 mode 字段时仍默认沿用主 API', () => {
+    const legacy = normalizeSettings({ api: { baseUrl: 'https://a.example/v1', apiKey: 'k', model: 'm' } });
+    assert.equal(legacy.api.mode, 'host');
+    assert.equal(legacy.api.baseUrl, 'https://a.example/v1');
+});
+
+test('翻译用模型默认留空（跟随聊天模型）', () => {
+    assert.equal(normalizeSettings(undefined).api.hostModel, '');
+    assert.equal(normalizeSettings({ api: {} }).api.hostModel, '');
+});
+
+test('翻译用模型能保存并去掉首尾空格', () => {
+    const settings = normalizeSettings({ api: { hostModel: '  gemini-2.5-flash  ' } });
+    assert.equal(settings.api.hostModel, 'gemini-2.5-flash');
+});
+
+test('思考强度默认跟随聊天（空串）', () => {
+    assert.equal(normalizeSettings(undefined).api.hostReasoning, '');
+    assert.equal(normalizeSettings({ api: { hostReasoning: '' } }).api.hostReasoning, '');
+});
+
+test('思考强度只接受合法档位，非法值回落到跟随', () => {
+    assert.equal(normalizeSettings({ api: { hostReasoning: 'low' } }).api.hostReasoning, 'low');
+    assert.equal(normalizeSettings({ api: { hostReasoning: ' HIGH ' } }).api.hostReasoning, 'high');
+    assert.equal(normalizeSettings({ api: { hostReasoning: 'nonsense' } }).api.hostReasoning, '');
+});
+
+console.log('\nGemini 4 档位换算');
+
+test('识别 Gemini 4 系模型', () => {
+    assert.equal(isGemini4('gemini-4-carbon'), true);
+    assert.equal(isGemini4('gemini-4-argon'), true);
+    assert.equal(isGemini4('gemini-4-neon'), true);
+    assert.equal(isGemini4('gemini_4_hydrogen'), true);
+    assert.equal(isGemini4('gemini-3.8-flash'), false);
+    assert.equal(isGemini4('gemini-2.5-pro'), false);
+    assert.equal(isGemini4(''), false);
+});
+
+test('Gemini 4 没有最小档：min 自动降级成 low', () => {
+    const result = resolveReasoningForModel('min', 'gemini-4-carbon');
+    assert.equal(result.level, 'low');
+    assert.equal(result.adjusted, true);
+    assert.ok(result.note.includes('最小'));
+});
+
+test('Gemini 4 没有最高档：max 自动降级成 high', () => {
+    const result = resolveReasoningForModel('max', 'gemini-4-carbon');
+    assert.equal(result.level, 'high');
+    assert.equal(result.adjusted, true);
+});
+
+test('Gemini 4 支持的 low/medium/high 原样通过', () => {
+    for (const level of ['low', 'medium', 'high']) {
+        const result = resolveReasoningForModel(level, 'gemini-4-carbon');
+        assert.equal(result.level, level);
+        assert.equal(result.adjusted, false);
+    }
+});
+
+test('Gemini 3.x 不受 4 系规则影响：min 保持 min', () => {
+    const result = resolveReasoningForModel('min', 'gemini-3.8-flash');
+    assert.equal(result.level, 'min');
+    assert.equal(result.adjusted, false);
+});
+
+test('空档位表示跟随聊天，不做任何换算', () => {
+    const result = resolveReasoningForModel('', 'gemini-4-carbon');
+    assert.equal(result.level, '');
+    assert.equal(result.adjusted, false);
+});
+
+test('auto 在 4 系上保持 auto（交给模型判断）', () => {
+    const result = resolveReasoningForModel('auto', 'gemini-4-carbon');
+    assert.equal(result.level, 'auto');
+    assert.equal(result.adjusted, false);
 });
 
 // ---------------------------------------------------------------------------
