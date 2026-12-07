@@ -7,6 +7,10 @@
     margin-bottom: 14px;
 }
 
+.reply-translator [hidden] {
+    display: none !important;
+}
+
 .reply-translator .rt-section-title {
     font-weight: 600;
     opacity: 0.9;
