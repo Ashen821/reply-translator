@@ -14,6 +14,7 @@ import {
     API_MODE,
     EXT_NAME,
     HISTORY_LIMIT,
+    buildCustomReasoningAttempts,
     buildSystemPrompt,
     buildUserContent,
     clampNumber,
@@ -24,11 +25,14 @@ import {
     findLastAiMessageId,
     formatDuration,
     isErrorCompletion,
+    isReasoningParamError,
+    isSilentReasoningExhaustion,
     maskProtected,
     normalizeApiMode,
     normalizeBaseUrl,
     normalizeGlossary,
     normalizeReasoningLevel,
+    normalizeReasoningProtocol,
     normalizeSettings,
     readTranslationState,
     resolveReasoningForModel,
@@ -128,6 +132,29 @@ function getActivePreset(settings = getSettings()) {
         settings.presets[0] ??
         { id: 'fallback', name: '默认', system: '' }
     );
+}
+
+function getActiveApiPreset(settings = getSettings()) {
+    return (
+        settings.apiPresets.find((preset) => preset.id === settings.activeApiPresetId) ??
+        settings.apiPresets[0]
+    );
+}
+
+/**
+ * 把选中的 API 预设字段同步到 settings.api，保证请求与校验读取一致。
+ * @param {any} settings
+ * @param {any} preset
+ */
+function applyApiPresetToSettings(settings, preset) {
+    if (!settings?.api || !preset) return;
+    settings.api.baseUrl = String(preset.baseUrl ?? '').trim();
+    settings.api.apiKey = String(preset.apiKey ?? '');
+    settings.api.model = String(preset.model ?? '').trim();
+    settings.api.customReasoning = normalizeReasoningLevel(preset.reasoning);
+    settings.api.reasoningProtocol = normalizeReasoningProtocol(preset.reasoningProtocol);
+    settings.api.temperature = clampNumber(preset.temperature, 0, 2, 0.3);
+    settings.api.maxTokens = Math.round(clampNumber(preset.maxTokens, 16, 32000, 4096));
 }
 
 // ---------------------------------------------------------------------------
@@ -374,8 +401,13 @@ async function requestCompletion({ systemPrompt, userContent, signal, maxTokens,
     }
 
     const baseUrl = normalizeBaseUrl(settings.api.baseUrl);
+    const attempts = buildCustomReasoningAttempts({
+        level: settings.api.customReasoning,
+        protocol: settings.api.reasoningProtocol,
+        model: settings.api.model,
+    });
 
-    const payload = {
+    const basePayload = {
         chat_completion_source: 'custom',
         custom_url: '',
         reverse_proxy: baseUrl,
@@ -390,35 +422,59 @@ async function requestCompletion({ systemPrompt, userContent, signal, maxTokens,
         stream: false,
     };
 
-    const response = await fetch(GENERATE_ENDPOINT, {
-        method: 'POST',
-        headers: ctx.getRequestHeaders(),
-        body: JSON.stringify(payload),
-        signal,
-    });
+    for (let i = 0; i < attempts.length; i += 1) {
+        const attempt = attempts[i];
+        const hasNext = i < attempts.length - 1;
+        const payload = { ...basePayload, ...attempt.patch };
 
-    const raw = await response.text();
-    if (!response.ok) {
-        throw attachRaw(new Error(`接口返回 HTTP ${response.status}：${truncate(raw, 300)}`), raw);
+        const response = await fetch(GENERATE_ENDPOINT, {
+            method: 'POST',
+            headers: ctx.getRequestHeaders(),
+            body: JSON.stringify(payload),
+            signal,
+        });
+
+        const raw = await response.text();
+        if (!response.ok) {
+            if (hasNext && isReasoningParamError(response.status, raw)) {
+                console.warn(LOG, `思考参数 [${attempt.label}] 被拒绝 (HTTP ${response.status})，尝试降级`, truncate(raw, 160));
+                continue;
+            }
+            throw attachRaw(new Error(`接口返回 HTTP ${response.status}：${truncate(raw, 300)}`), raw);
+        }
+
+        let data;
+        try {
+            data = JSON.parse(raw);
+        } catch {
+            throw attachRaw(new Error(`接口返回的不是 JSON：${truncate(raw, 300)}`), raw);
+        }
+
+        if (isErrorCompletion(data)) {
+            const detail = extractErrorMessage(data);
+            if (hasNext && isReasoningParamError(400, detail || raw)) {
+                console.warn(LOG, `思考参数 [${attempt.label}] 返回错误，尝试降级`, detail);
+                continue;
+            }
+            throw attachRaw(new Error(detail || '生成失败，宿主没有返回错误详情'), data);
+        }
+
+        const text = extractCompletionText(data).trim();
+        if (!text) {
+            if (hasNext && isSilentReasoningExhaustion(data)) {
+                console.warn(LOG, `思考参数 [${attempt.label}] 可能未生效（只有 reasoning_content），尝试备选协议`);
+                continue;
+            }
+            throw attachRaw(new Error(describeEmptyCompletion(data)), data);
+        }
+
+        if (attempt.isFallback) {
+            console.info(LOG, `思考参数已自动降级为：${attempt.label}`);
+        }
+        return text;
     }
 
-    let data;
-    try {
-        data = JSON.parse(raw);
-    } catch {
-        throw attachRaw(new Error(`接口返回的不是 JSON：${truncate(raw, 300)}`), raw);
-    }
-
-    if (isErrorCompletion(data)) {
-        const detail = extractErrorMessage(data);
-        throw attachRaw(new Error(detail || '生成失败，宿主没有返回错误详情'), data);
-    }
-
-    const text = extractCompletionText(data).trim();
-    if (!text) {
-        throw attachRaw(new Error(describeEmptyCompletion(data)), data);
-    }
-    return text;
+    throw new Error('思考参数兼容降级耗尽，未能拿到有效译文');
 }
 
 /**
@@ -799,6 +855,16 @@ function panelMarkup() {
             <div class="rt-muted" id="rt_host_reasoning_hint"></div>
 
             <div id="rt_custom_fields">
+                <div class="rt-field">
+                    <span>接口预设方案（自动保存当前配置）</span>
+                    <div id="rt_api_preset_chips" class="rt-chips"></div>
+                    <div class="rt-inline">
+                        <input id="rt_new_api_preset_name" class="text_pole rt-grow" type="text" placeholder="新接口方案名称" />
+                        <button id="rt_new_api_preset" type="button" class="menu_button">新建</button>
+                        <button id="rt_save_as_api_preset" type="button" class="menu_button">另存为</button>
+                        <button id="rt_delete_api_preset" type="button" class="menu_button">删除当前</button>
+                    </div>
+                </div>
                 <label class="rt-field">
                     <span>API 地址</span>
                     <input id="rt_base_url" class="text_pole" type="text" placeholder="https://api.example.com/v1" />
@@ -811,6 +877,32 @@ function panelMarkup() {
                     <span>模型</span>
                     <input id="rt_model" class="text_pole" type="text" placeholder="gpt-4o-mini" />
                 </label>
+                <div class="rt-inline">
+                    <label class="rt-field rt-field-mini">
+                        <span>思考强度</span>
+                        <select id="rt_custom_reasoning" class="text_pole">
+                            <option value="">不单独设置（跟随服务商）</option>
+                            <option value="auto">自动（交给模型判断）</option>
+                            <option value="min">最小 / 关闭思考</option>
+                            <option value="low">低</option>
+                            <option value="medium">中</option>
+                            <option value="high">高</option>
+                            <option value="max">最大</option>
+                        </select>
+                    </label>
+                    <label class="rt-field rt-field-mini">
+                        <span>思考参数兼容</span>
+                        <select id="rt_reasoning_protocol" class="text_pole">
+                            <option value="auto">自动兼容（优先标准，失败保底）</option>
+                            <option value="openai">OpenAI (reasoning_effort)</option>
+                            <option value="thinking">GLM / DeepSeek (thinking)</option>
+                            <option value="enable_thinking">Qwen (enable_thinking)</option>
+                            <option value="nested_reasoning">嵌套对象 (reasoning)</option>
+                            <option value="none">不发送思考参数</option>
+                        </select>
+                    </label>
+                </div>
+                <div class="rt-muted" id="rt_custom_reasoning_hint"></div>
             </div>
 
             <div class="rt-inline">
@@ -925,6 +1017,7 @@ function mountPanel() {
 
     wirePanel();
     syncInputs();
+    renderApiPresetChips();
     renderPresetChips();
     renderHistory();
 }
@@ -956,13 +1049,39 @@ function wirePanel() {
         syncApiModeUi();
     });
     bindText('#rt_base_url', (value) => {
-        settings().api.baseUrl = value;
+        const current = settings();
+        current.api.baseUrl = value;
+        const preset = getActiveApiPreset(current);
+        if (preset) preset.baseUrl = value.trim();
     });
     bindText('#rt_api_key', (value) => {
-        settings().api.apiKey = value;
+        const current = settings();
+        current.api.apiKey = value;
+        const preset = getActiveApiPreset(current);
+        if (preset) preset.apiKey = value;
     });
     bindText('#rt_model', (value) => {
-        settings().api.model = value;
+        const current = settings();
+        current.api.model = value;
+        const preset = getActiveApiPreset(current);
+        if (preset) preset.model = value.trim();
+        syncApiModeUi();
+    });
+    bindText('#rt_custom_reasoning', (value) => {
+        const current = settings();
+        const level = normalizeReasoningLevel(value);
+        current.api.customReasoning = level;
+        const preset = getActiveApiPreset(current);
+        if (preset) preset.reasoning = level;
+        syncApiModeUi();
+    });
+    bindText('#rt_reasoning_protocol', (value) => {
+        const current = settings();
+        const protocol = normalizeReasoningProtocol(value);
+        current.api.reasoningProtocol = protocol;
+        const preset = getActiveApiPreset(current);
+        if (preset) preset.reasoningProtocol = protocol;
+        syncApiModeUi();
     });
     bindText('#rt_glossary', (value) => {
         settings().glossary = value;
@@ -970,10 +1089,99 @@ function wirePanel() {
     });
 
     bindText('#rt_temperature', (value) => {
-        settings().api.temperature = clampNumber(value, 0, 2, 0.3);
+        const current = settings();
+        const val = clampNumber(value, 0, 2, 0.3);
+        current.api.temperature = val;
+        if (normalizeApiMode(current.api.mode) === API_MODE.CUSTOM) {
+            const preset = getActiveApiPreset(current);
+            if (preset) preset.temperature = val;
+        }
     });
     bindText('#rt_max_tokens', (value) => {
-        settings().api.maxTokens = Math.round(clampNumber(value, 16, 32000, 4096));
+        const current = settings();
+        const val = Math.round(clampNumber(value, 16, 32000, 4096));
+        current.api.maxTokens = val;
+        if (normalizeApiMode(current.api.mode) === API_MODE.CUSTOM) {
+            const preset = getActiveApiPreset(current);
+            if (preset) preset.maxTokens = val;
+        }
+    });
+
+    qs('#rt_new_api_preset')?.addEventListener('click', () => {
+        const nameInput = qs('#rt_new_api_preset_name');
+        const name = String(nameInput?.value ?? '').trim();
+        if (!name) {
+            toast.info('先给新接口方案起个名字');
+            return;
+        }
+        const current = settings();
+        const id = `api-${Date.now()}`;
+        const created = {
+            id,
+            name,
+            baseUrl: '',
+            apiKey: '',
+            model: '',
+            reasoning: '',
+            reasoningProtocol: 'auto',
+            temperature: 0.3,
+            maxTokens: 4096,
+        };
+        current.apiPresets.push(created);
+        current.activeApiPresetId = id;
+        applyApiPresetToSettings(current, created);
+        if (nameInput) nameInput.value = '';
+        saveSettings();
+        renderApiPresetChips();
+        syncInputs();
+        toast.success(`已新建接口方案「${name}」`);
+    });
+
+    qs('#rt_save_as_api_preset')?.addEventListener('click', () => {
+        const nameInput = qs('#rt_new_api_preset_name');
+        const name = String(nameInput?.value ?? '').trim();
+        if (!name) {
+            toast.info('在左侧输入框填上新方案名称，再点另存为');
+            return;
+        }
+        const current = settings();
+        const active = getActiveApiPreset(current);
+        const id = `api-${Date.now()}`;
+        const cloned = {
+            id,
+            name,
+            baseUrl: active?.baseUrl ?? current.api.baseUrl,
+            apiKey: active?.apiKey ?? current.api.apiKey,
+            model: active?.model ?? current.api.model,
+            reasoning: active?.reasoning ?? current.api.customReasoning,
+            reasoningProtocol: active?.reasoningProtocol ?? current.api.reasoningProtocol,
+            temperature: active?.temperature ?? current.api.temperature,
+            maxTokens: active?.maxTokens ?? current.api.maxTokens,
+        };
+        current.apiPresets.push(cloned);
+        current.activeApiPresetId = id;
+        applyApiPresetToSettings(current, cloned);
+        if (nameInput) nameInput.value = '';
+        saveSettings();
+        renderApiPresetChips();
+        syncInputs();
+        toast.success(`已另存为接口方案「${name}」`);
+    });
+
+    qs('#rt_delete_api_preset')?.addEventListener('click', () => {
+        const current = settings();
+        if (current.apiPresets.length <= 1) {
+            toast.info('至少保留一个接口方案');
+            return;
+        }
+        const active = getActiveApiPreset(current);
+        current.apiPresets = current.apiPresets.filter((item) => item.id !== active.id);
+        current.activeApiPresetId = current.apiPresets[0].id;
+        applyApiPresetToSettings(current, current.apiPresets[0]);
+        saveSettings();
+        renderApiPresetChips();
+        syncInputs();
+        toast.success(`已删除接口方案「${active.name}」`);
     });
     bindText('#rt_chunk_chars', (value) => {
         settings().api.chunkChars = Math.round(clampNumber(value, 500, 200000, 8000));
@@ -1102,6 +1310,8 @@ function syncInputs() {
     set('#rt_base_url', settings.api.baseUrl);
     set('#rt_api_key', settings.api.apiKey);
     set('#rt_model', settings.api.model);
+    set('#rt_custom_reasoning', settings.api.customReasoning);
+    set('#rt_reasoning_protocol', settings.api.reasoningProtocol);
     set('#rt_temperature', settings.api.temperature);
     set('#rt_max_tokens', settings.api.maxTokens);
     set('#rt_chunk_chars', settings.api.chunkChars);
@@ -1205,6 +1415,54 @@ function syncApiModeUi() {
         testHint.textContent = isHost
             ? '测的就是主 API（会按上面的「翻译用模型」发），能正常聊天一般就能正常翻译。'
             : '第一次会让 App 弹窗询问是否允许访问该域名，同意即可。';
+    }
+
+    const customReasoningHint = qs('#rt_custom_reasoning_hint');
+    if (customReasoningHint) {
+        if (isHost) {
+            customReasoningHint.hidden = true;
+        } else {
+            customReasoningHint.hidden = false;
+            const level = settings.api.customReasoning;
+            if (!level || level === 'auto') {
+                customReasoningHint.textContent = '当前不强制干预思考参数，由服务商和模型自行决定。';
+            } else {
+                const attempts = buildCustomReasoningAttempts({
+                    level,
+                    protocol: settings.api.reasoningProtocol,
+                    model: settings.api.model,
+                });
+                const first = attempts[0];
+                const fallbackNote = attempts.length > 1 ? '；若接口不认会自动降级或剥离参数保底' : '';
+                customReasoningHint.textContent = `首选按 ${first.label} 发送${fallbackNote}。`;
+            }
+        }
+    }
+}
+
+function renderApiPresetChips() {
+    const box = qs('#rt_api_preset_chips');
+    if (!box) return;
+
+    const settings = getSettings();
+    box.textContent = '';
+
+    for (const preset of settings.apiPresets) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'menu_button rt-chip';
+        chip.textContent = preset.name;
+        chip.title = preset.model ? `${preset.name} (${preset.model})` : preset.name;
+        if (preset.id === settings.activeApiPresetId) chip.classList.add('rt-chip-active');
+        chip.addEventListener('click', () => {
+            const current = getSettings();
+            current.activeApiPresetId = preset.id;
+            applyApiPresetToSettings(current, preset);
+            saveSettings();
+            renderApiPresetChips();
+            syncInputs();
+        });
+        box.append(chip);
     }
 }
 

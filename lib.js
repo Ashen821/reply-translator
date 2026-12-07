@@ -167,14 +167,34 @@ export function normalizeApiMode(raw) {
 /** 可用的思考强度档位（和酒馆 reasoning_effort 的取值一致） */
 export const REASONING_LEVELS = ['auto', 'min', 'low', 'medium', 'high', 'max'];
 
+/** custom 模式下的思考参数兼容协议 */
+export const REASONING_PROTOCOLS = [
+    'auto',
+    'openai',
+    'thinking',
+    'enable_thinking',
+    'nested_reasoning',
+    'none',
+];
+
 /**
- * 归一化思考强度。空值表示「跟聊天保持一致」。
+ * 归一化思考强度。空值表示「跟聊天保持一致 / 不单独设置」。
  * @param {unknown} raw
  * @returns {string} '' 或 REASONING_LEVELS 里的一个
  */
 export function normalizeReasoningLevel(raw) {
     const value = String(raw ?? '').trim().toLowerCase();
     return REASONING_LEVELS.includes(value) ? value : '';
+}
+
+/**
+ * 归一化思考协议兼容模式。非法值回落到 auto。
+ * @param {unknown} raw
+ * @returns {'auto'|'openai'|'thinking'|'enable_thinking'|'nested_reasoning'|'none'}
+ */
+export function normalizeReasoningProtocol(raw) {
+    const value = String(raw ?? '').trim().toLowerCase();
+    return REASONING_PROTOCOLS.includes(value) ? /** @type {any} */ (value) : 'auto';
 }
 
 /**
@@ -231,6 +251,171 @@ export function resolveReasoningForModel(level, model) {
     return { level: normalized, adjusted: false, note: '' };
 }
 
+/**
+ * 按指定协议生成单次请求的思考参数补丁。
+ * @param {string} protocol
+ * @param {string} level
+ * @param {unknown} model
+ * @returns {Record<string, any>}
+ */
+export function buildReasoningPatch(protocol, level, model) {
+    const normalizedLevel = normalizeReasoningLevel(level);
+    const normalizedProtocol = normalizeReasoningProtocol(protocol);
+    if (!normalizedLevel || normalizedProtocol === 'none') {
+        return {};
+    }
+
+    // auto 档位表示交给模型自行判断，不强制注入参数
+    if (normalizedLevel === 'auto') {
+        return {};
+    }
+
+    if (normalizedProtocol === 'openai') {
+        if (isGemini4(model)) {
+            const resolved = resolveReasoningForModel(normalizedLevel, model);
+            return resolved.level ? { reasoning_effort: resolved.level } : {};
+        }
+        const effortMap = {
+            min: 'minimal',
+            low: 'low',
+            medium: 'medium',
+            high: 'high',
+            max: 'high',
+        };
+        return { reasoning_effort: effortMap[normalizedLevel] ?? normalizedLevel };
+    }
+
+    if (normalizedProtocol === 'thinking') {
+        return {
+            thinking: {
+                type: normalizedLevel === 'min' ? 'disabled' : 'enabled',
+            },
+        };
+    }
+
+    if (normalizedProtocol === 'enable_thinking') {
+        return {
+            enable_thinking: normalizedLevel !== 'min',
+        };
+    }
+
+    if (normalizedProtocol === 'nested_reasoning') {
+        if (normalizedLevel === 'min') {
+            return { reasoning: { enabled: false } };
+        }
+        const effort = normalizedLevel === 'max' ? 'high' : normalizedLevel;
+        return { reasoning: { effort } };
+    }
+
+    return {};
+}
+
+/**
+ * 为 custom 模式生成按优先级排序的思考参数尝试序列（含保底降级）。
+ *
+ * auto 模式下优先发送标准 reasoning_effort；若上游 400 拒绝或静默忽略，
+ * 按模型家族依次尝试 thinking / enable_thinking / nested_reasoning，最终保底剥离思考参数。
+ *
+ * @param {{ level?: string, protocol?: string, model?: string }} options
+ * @returns {Array<{ protocol: string, patch: Record<string, any>, label: string, isFallback: boolean }>}
+ */
+export function buildCustomReasoningAttempts({ level, protocol, model }) {
+    const normalizedLevel = normalizeReasoningLevel(level);
+    const normalizedProtocol = normalizeReasoningProtocol(protocol);
+    const modelName = String(model ?? '');
+
+    if (!normalizedLevel || normalizedLevel === 'auto' || normalizedProtocol === 'none') {
+        return [{ protocol: 'none', patch: {}, label: '不传思考参数', isFallback: false }];
+    }
+
+    const labelMap = {
+        openai: 'OpenAI (reasoning_effort)',
+        thinking: 'GLM/DeepSeek (thinking)',
+        enable_thinking: 'Qwen (enable_thinking)',
+        nested_reasoning: '嵌套对象 (reasoning)',
+        none: '无思考参数（保底）',
+    };
+
+    const makeAttempt = (proto, isFallback) => ({
+        protocol: proto,
+        patch: buildReasoningPatch(proto, normalizedLevel, modelName),
+        label: labelMap[proto] ?? proto,
+        isFallback,
+    });
+
+    if (normalizedProtocol !== 'auto') {
+        return [
+            makeAttempt(normalizedProtocol, false),
+            makeAttempt('none', true),
+        ];
+    }
+
+    // auto 模式：优先发 reasoning_effort，再按模型特征准备备选协议，最后无参数保底
+    const order = ['openai'];
+    if (/qwen|qwq/i.test(modelName)) {
+        order.push('enable_thinking', 'thinking', 'nested_reasoning');
+    } else {
+        order.push('thinking', 'nested_reasoning', 'enable_thinking');
+    }
+
+    const attempts = [];
+    const seenJson = new Set();
+    for (let i = 0; i < order.length; i += 1) {
+        const attempt = makeAttempt(order[i], i > 0);
+        const key = JSON.stringify(attempt.patch);
+        if (key === '{}' || seenJson.has(key)) continue;
+        seenJson.add(key);
+        attempts.push(attempt);
+    }
+    attempts.push(makeAttempt('none', true));
+    return attempts;
+}
+
+/**
+ * 判断 HTTP 错误响应是否由思考参数不被支持/格式不兼容引起。
+ * @param {number} status HTTP 状态码
+ * @param {unknown} rawText 响应正文或错误信息
+ * @returns {boolean}
+ */
+export function isReasoningParamError(status, rawText) {
+    if (status !== 400 && status !== 422) return false;
+    const text = String(rawText ?? '');
+    return /reasoning|thinking|enable_thinking|effort|unknown\s+(field|parameter|argument)|unrecognized|unsupported|extra\s+inputs?\s+are\s+not\s+permitted|invalid\s+parameter|unexpected\s+keyword/i.test(
+        text,
+    );
+}
+
+/**
+ * 判断 200 响应是否属于「思考吃光 token 导致正文为空」（常见于思考关闭参数被静默忽略）。
+ * @param {any} data
+ * @returns {boolean}
+ */
+export function isSilentReasoningExhaustion(data) {
+    if (!data || typeof data !== 'object') return false;
+    if (extractCompletionText(data).trim()) return false;
+    const choice = Array.isArray(data.choices) ? data.choices[0] : null;
+    const message = choice?.message;
+    return Boolean(
+        message?.reasoning_content ||
+            message?.reasoning ||
+            choice?.reasoning_content ||
+            choice?.reasoning,
+    );
+}
+
+/** 默认的 custom API 预设模板 */
+export const DEFAULT_API_PRESET = {
+    id: 'default-custom',
+    name: '默认接口',
+    baseUrl: '',
+    apiKey: '',
+    model: '',
+    reasoning: '',
+    reasoningProtocol: 'auto',
+    temperature: 0.3,
+    maxTokens: 4096,
+};
+
 /** 默认设置。注意：这是一份模板，使用前必须深拷贝。 */
 export const DEFAULT_SETTINGS = {
     api: {
@@ -244,6 +429,10 @@ export const DEFAULT_SETTINGS = {
          * 注意 Gemini 4 系只认 low/medium/high，填 min 会被上游拒绝。
          */
         hostReasoning: '',
+        /** custom 模式下的思考强度，留空 = 不传 */
+        customReasoning: '',
+        /** custom 模式下的思考参数兼容协议 */
+        reasoningProtocol: 'auto',
         baseUrl: '',
         apiKey: '',
         model: '',
@@ -251,6 +440,8 @@ export const DEFAULT_SETTINGS = {
         maxTokens: 4096,
         chunkChars: 8000,
     },
+    apiPresets: [DEFAULT_API_PRESET],
+    activeApiPresetId: DEFAULT_API_PRESET.id,
     presets: DEFAULT_PRESETS,
     activePresetId: 'en-zh',
     glossary: '',
@@ -741,6 +932,8 @@ export function normalizeSettings(raw) {
         mode: normalizeApiMode(api.mode ?? defaults.api.mode),
         hostModel: String(api.hostModel ?? defaults.api.hostModel).trim(),
         hostReasoning: normalizeReasoningLevel(api.hostReasoning),
+        customReasoning: normalizeReasoningLevel(api.customReasoning),
+        reasoningProtocol: normalizeReasoningProtocol(api.reasoningProtocol),
         baseUrl: String(api.baseUrl ?? defaults.api.baseUrl).trim(),
         apiKey: String(api.apiKey ?? defaults.api.apiKey),
         model: String(api.model ?? defaults.api.model).trim(),
@@ -748,6 +941,51 @@ export function normalizeSettings(raw) {
         maxTokens: Math.round(clampNumber(api.maxTokens, 16, 32000, defaults.api.maxTokens)),
         chunkChars: Math.round(clampNumber(api.chunkChars, 500, 200000, defaults.api.chunkChars)),
     };
+
+    const rawApiPresets = Array.isArray(source.apiPresets)
+        ? source.apiPresets
+            .filter((preset) => preset && typeof preset === 'object' && typeof preset.id === 'string' && preset.id)
+            .map((preset) => ({
+                id: preset.id,
+                name: String(preset.name ?? preset.id),
+                baseUrl: String(preset.baseUrl ?? '').trim(),
+                apiKey: String(preset.apiKey ?? ''),
+                model: String(preset.model ?? '').trim(),
+                reasoning: normalizeReasoningLevel(preset.reasoning),
+                reasoningProtocol: normalizeReasoningProtocol(preset.reasoningProtocol),
+                temperature: clampNumber(preset.temperature, 0, 2, settings.api.temperature),
+                maxTokens: Math.round(clampNumber(preset.maxTokens, 16, 32000, settings.api.maxTokens)),
+            }))
+        : [];
+
+    settings.apiPresets = rawApiPresets.length > 0
+        ? rawApiPresets
+        : [{
+            id: DEFAULT_API_PRESET.id,
+            name: DEFAULT_API_PRESET.name,
+            baseUrl: settings.api.baseUrl,
+            apiKey: settings.api.apiKey,
+            model: settings.api.model,
+            reasoning: settings.api.customReasoning,
+            reasoningProtocol: settings.api.reasoningProtocol,
+            temperature: settings.api.temperature,
+            maxTokens: settings.api.maxTokens,
+        }];
+
+    const activeApiPreset = settings.apiPresets.find((preset) => preset.id === source.activeApiPresetId)
+        ?? settings.apiPresets[0];
+    settings.activeApiPresetId = activeApiPreset.id;
+
+    // 当用户已有显式 apiPresets 时，把当前激活预设同步到 settings.api，保证校验与请求读取一致
+    if (rawApiPresets.length > 0) {
+        settings.api.baseUrl = activeApiPreset.baseUrl;
+        settings.api.apiKey = activeApiPreset.apiKey;
+        settings.api.model = activeApiPreset.model;
+        settings.api.customReasoning = activeApiPreset.reasoning;
+        settings.api.reasoningProtocol = activeApiPreset.reasoningProtocol;
+        settings.api.temperature = activeApiPreset.temperature;
+        settings.api.maxTokens = activeApiPreset.maxTokens;
+    }
 
     const presets = Array.isArray(source.presets)
         ? source.presets

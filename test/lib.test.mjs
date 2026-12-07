@@ -7,6 +7,8 @@ import assert from 'node:assert/strict';
 import {
     BASE_RULES,
     DEFAULT_SETTINGS,
+    buildCustomReasoningAttempts,
+    buildReasoningPatch,
     buildSystemPrompt,
     buildUserContent,
     clampNumber,
@@ -18,10 +20,13 @@ import {
     formatDuration,
     isErrorCompletion,
     isGemini4,
+    isReasoningParamError,
+    isSilentReasoningExhaustion,
     maskProtected,
     normalizeApiMode,
     normalizeBaseUrl,
     normalizeReasoningLevel,
+    normalizeReasoningProtocol,
     resolveReasoningForModel,
     normalizeGlossary,
     normalizeSettings,
@@ -584,6 +589,120 @@ test('auto 在 4 系上保持 auto（交给模型判断）', () => {
     const result = resolveReasoningForModel('auto', 'gemini-4-carbon');
     assert.equal(result.level, 'auto');
     assert.equal(result.adjusted, false);
+});
+
+console.log('\nAPI 预设与迁移');
+
+test('旧版设置没有 apiPresets 时，自动用 api 字段迁移出默认预设', () => {
+    const settings = normalizeSettings({
+        api: {
+            mode: 'custom',
+            baseUrl: 'https://open.example.com/v1',
+            apiKey: 'sk-old',
+            model: 'glm-5.2',
+            temperature: 0.4,
+            maxTokens: 8192,
+        },
+    });
+    assert.equal(settings.apiPresets.length, 1);
+    assert.equal(settings.activeApiPresetId, settings.apiPresets[0].id);
+    assert.equal(settings.apiPresets[0].baseUrl, 'https://open.example.com/v1');
+    assert.equal(settings.apiPresets[0].apiKey, 'sk-old');
+    assert.equal(settings.apiPresets[0].model, 'glm-5.2');
+    assert.equal(settings.apiPresets[0].maxTokens, 8192);
+});
+
+test('存在多个 apiPresets 时，activeApiPresetId 对应的配置会同步到 settings.api', () => {
+    const settings = normalizeSettings({
+        apiPresets: [
+            { id: 'p1', name: 'OpenCodeGo', baseUrl: 'https://a.example/v1', apiKey: 'k1', model: 'glm-5.2', reasoning: 'min', reasoningProtocol: 'thinking', temperature: 0.2, maxTokens: 4096 },
+            { id: 'p2', name: 'CommandCode', baseUrl: 'https://b.example/v1', apiKey: 'k2', model: 'deepseek-v4.1', reasoning: 'low', reasoningProtocol: 'auto', temperature: 0.5, maxTokens: 8192 },
+        ],
+        activeApiPresetId: 'p2',
+    });
+    assert.equal(settings.activeApiPresetId, 'p2');
+    assert.equal(settings.api.baseUrl, 'https://b.example/v1');
+    assert.equal(settings.api.apiKey, 'k2');
+    assert.equal(settings.api.model, 'deepseek-v4.1');
+    assert.equal(settings.api.customReasoning, 'low');
+    assert.equal(settings.api.reasoningProtocol, 'auto');
+    assert.equal(settings.api.maxTokens, 8192);
+});
+
+test('失效的 activeApiPresetId 会回落到第一个 API 预设', () => {
+    const settings = normalizeSettings({
+        apiPresets: [
+            { id: 'p1', name: 'A', baseUrl: 'https://a/v1', model: 'm1' },
+        ],
+        activeApiPresetId: 'not-exists',
+    });
+    assert.equal(settings.activeApiPresetId, 'p1');
+    assert.equal(settings.api.model, 'm1');
+});
+
+console.log('\nCustom 思考强度与多协议兼容');
+
+test('normalizeReasoningProtocol 识别合法协议并回落非法值到 auto', () => {
+    assert.equal(normalizeReasoningProtocol('THINKING'), 'thinking');
+    assert.equal(normalizeReasoningProtocol('enable_thinking'), 'enable_thinking');
+    assert.equal(normalizeReasoningProtocol('nested_reasoning'), 'nested_reasoning');
+    assert.equal(normalizeReasoningProtocol('none'), 'none');
+    assert.equal(normalizeReasoningProtocol('unknown'), 'auto');
+});
+
+test('buildReasoningPatch 按不同协议生成对应请求体字段', () => {
+    assert.deepEqual(buildReasoningPatch('openai', 'min', 'deepseek-v4.1'), { reasoning_effort: 'minimal' });
+    assert.deepEqual(buildReasoningPatch('openai', 'min', 'gemini-4-carbon'), { reasoning_effort: 'low' });
+    assert.deepEqual(buildReasoningPatch('thinking', 'min', 'glm-5.2'), { thinking: { type: 'disabled' } });
+    assert.deepEqual(buildReasoningPatch('thinking', 'high', 'glm-5.2'), { thinking: { type: 'enabled' } });
+    assert.deepEqual(buildReasoningPatch('enable_thinking', 'min', 'qwen3-235b'), { enable_thinking: false });
+    assert.deepEqual(buildReasoningPatch('nested_reasoning', 'low', 'glm-5.2'), { reasoning: { effort: 'low' } });
+    assert.deepEqual(buildReasoningPatch('nested_reasoning', 'min', 'glm-5.2'), { reasoning: { enabled: false } });
+    assert.deepEqual(buildReasoningPatch('openai', '', 'glm-5.2'), {});
+    assert.deepEqual(buildReasoningPatch('openai', 'auto', 'glm-5.2'), {});
+});
+
+test('auto 模式下优先发 reasoning_effort，失败后按模型备选并最终无参数保底', () => {
+    const glmAttempts = buildCustomReasoningAttempts({ level: 'min', protocol: 'auto', model: 'glm-5.2' });
+    assert.equal(glmAttempts[0].protocol, 'openai');
+    assert.deepEqual(glmAttempts[0].patch, { reasoning_effort: 'minimal' });
+    assert.equal(glmAttempts[1].protocol, 'thinking');
+    assert.equal(glmAttempts.at(-1).protocol, 'none');
+    assert.deepEqual(glmAttempts.at(-1).patch, {});
+
+    const qwenAttempts = buildCustomReasoningAttempts({ level: 'min', protocol: 'auto', model: 'qwen3-32b' });
+    assert.equal(qwenAttempts[0].protocol, 'openai');
+    assert.equal(qwenAttempts[1].protocol, 'enable_thinking');
+    assert.equal(qwenAttempts.at(-1).protocol, 'none');
+});
+
+test('显式指定协议时只尝试该协议与无参数保底', () => {
+    const attempts = buildCustomReasoningAttempts({ level: 'low', protocol: 'thinking', model: 'deepseek-v4.1' });
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].protocol, 'thinking');
+    assert.equal(attempts[1].protocol, 'none');
+});
+
+test('isReasoningParamError 识别 400/422 思考参数报错，不误伤普通错误', () => {
+    assert.equal(isReasoningParamError(400, '{"error":"Unknown field: reasoning_effort"}'), true);
+    assert.equal(isReasoningParamError(422, 'Extra inputs are not permitted: thinking'), true);
+    assert.equal(isReasoningParamError(401, 'invalid api key'), false);
+    assert.equal(isReasoningParamError(400, 'context_length_exceeded'), false);
+});
+
+test('isSilentReasoningExhaustion 识别空正文且存在 reasoning_content', () => {
+    assert.equal(
+        isSilentReasoningExhaustion({
+            choices: [{ message: { content: '', reasoning_content: 'thinking...' } }],
+        }),
+        true,
+    );
+    assert.equal(
+        isSilentReasoningExhaustion({
+            choices: [{ message: { content: '翻译结果', reasoning_content: 'thinking...' } }],
+        }),
+        false,
+    );
 });
 
 // ---------------------------------------------------------------------------
