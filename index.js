@@ -22,6 +22,7 @@ import {
     describeEmptyCompletion,
     extractCompletionText,
     extractErrorMessage,
+    extractModelIds,
     findLastAiMessageId,
     formatDuration,
     isErrorCompletion,
@@ -45,6 +46,7 @@ const LOG = '[reply-translator]';
 const PANEL_ID = 'rt_panel';
 const FAB_ID = 'rt_fab';
 const GENERATE_ENDPOINT = '/api/backends/chat-completions/generate';
+const STATUS_ENDPOINT = '/api/backends/chat-completions/status';
 
 /** @type {any} */
 let ctx = null;
@@ -875,7 +877,11 @@ function panelMarkup() {
                 </label>
                 <label class="rt-field">
                     <span>模型</span>
-                    <input id="rt_model" class="text_pole" type="text" placeholder="gpt-4o-mini" />
+                    <div class="rt-inline">
+                        <input id="rt_model" class="text_pole rt-grow" type="text" placeholder="gpt-4o-mini" />
+                        <button id="rt_fetch_models" type="button" class="menu_button">拉取列表</button>
+                    </div>
+                    <select id="rt_model_select" class="text_pole" hidden></select>
                 </label>
                 <div class="rt-inline">
                     <label class="rt-field rt-field-mini">
@@ -1053,6 +1059,8 @@ function wirePanel() {
         current.api.baseUrl = value;
         const preset = getActiveApiPreset(current);
         if (preset) preset.baseUrl = value.trim();
+        const modelSelect = qs('#rt_model_select');
+        if (modelSelect) modelSelect.hidden = true;
     });
     bindText('#rt_api_key', (value) => {
         const current = settings();
@@ -1065,7 +1073,26 @@ function wirePanel() {
         current.api.model = value;
         const preset = getActiveApiPreset(current);
         if (preset) preset.model = value.trim();
+        const modelSelect = qs('#rt_model_select');
+        if (modelSelect instanceof HTMLSelectElement && !modelSelect.hidden) {
+            modelSelect.value = value.trim();
+        }
         syncApiModeUi();
+    });
+    qs('#rt_model_select')?.addEventListener('change', (event) => {
+        const value = event.target instanceof HTMLSelectElement ? event.target.value : '';
+        if (!value) return;
+        const current = settings();
+        current.api.model = value;
+        const preset = getActiveApiPreset(current);
+        if (preset) preset.model = value;
+        const input = qs('#rt_model');
+        if (input instanceof HTMLInputElement) input.value = value;
+        saveSettings();
+        syncApiModeUi();
+    });
+    qs('#rt_fetch_models')?.addEventListener('click', () => {
+        void fetchCustomModels();
     });
     bindText('#rt_custom_reasoning', (value) => {
         const current = settings();
@@ -1556,6 +1583,110 @@ async function testConnection() {
         const detail = flattenMessage(error?.message ?? error, 200);
         setStatus(`连接失败：${detail}`);
         toast.error(`连接失败：${detail}`);
+    }
+}
+
+/**
+ * 拉取 custom 供应商的模型列表并填充到下拉选择框。
+ * 优先走宿主代理 /api/backends/chat-completions/status（无 CORS 限制），
+ * 若宿主未实现该端点（404/405）再尝试直接请求 baseUrl/models。
+ */
+async function fetchCustomModels() {
+    const settings = getSettings();
+    const baseUrl = normalizeBaseUrl(settings.api.baseUrl);
+    if (!baseUrl) {
+        toast.error('请先填写 API 地址');
+        return;
+    }
+    try {
+        new URL(baseUrl);
+    } catch {
+        toast.error(`API 地址不合法：${baseUrl}`);
+        return;
+    }
+
+    const button = qs('#rt_fetch_models');
+    const prevLabel = button?.textContent ?? '拉取列表';
+    if (button) {
+        button.textContent = '拉取中…';
+        button.disabled = true;
+    }
+    setStatus('正在拉取模型列表…');
+
+    try {
+        let response = await fetch(STATUS_ENDPOINT, {
+            method: 'POST',
+            headers: ctx.getRequestHeaders(),
+            body: JSON.stringify({
+                chat_completion_source: 'custom',
+                custom_url: '',
+                reverse_proxy: baseUrl,
+                proxy_password: settings.api.apiKey,
+            }),
+        });
+
+        // 少数精简版宿主未提供 /status 时，兜底直连 /models
+        if (response.status === 404 || response.status === 405) {
+            const headers = settings.api.apiKey
+                ? { Authorization: `Bearer ${settings.api.apiKey}` }
+                : {};
+            response = await fetch(`${baseUrl}/models`, { method: 'GET', headers });
+        }
+
+        const raw = await response.text();
+        if (!response.ok) {
+            throw attachRaw(new Error(`接口返回 HTTP ${response.status}：${truncate(raw, 200)}`), raw);
+        }
+
+        let data;
+        try {
+            data = JSON.parse(raw);
+        } catch {
+            throw attachRaw(new Error(`返回的不是 JSON：${truncate(raw, 200)}`), raw);
+        }
+
+        const models = extractModelIds(data);
+        if (models.length === 0) {
+            throw attachRaw(new Error('接口成功返回，但没有找到可用模型列表'), data);
+        }
+
+        const select = qs('#rt_model_select');
+        if (select instanceof HTMLSelectElement) {
+            select.textContent = '';
+            const placeholder = document.createElement('option');
+            placeholder.value = '';
+            placeholder.textContent = `— 已拉取 ${models.length} 个模型，点此选择 —`;
+            select.append(placeholder);
+
+            for (const id of models) {
+                const option = document.createElement('option');
+                option.value = id;
+                option.textContent = id;
+                select.append(option);
+            }
+
+            const currentModel = String(settings.api.model ?? '').trim();
+            if (currentModel && models.includes(currentModel)) {
+                select.value = currentModel;
+            } else {
+                select.value = '';
+            }
+            select.hidden = false;
+        }
+
+        setStatus(`已拉取 ${models.length} 个模型`);
+        toast.success(`已拉取 ${models.length} 个模型`);
+    } catch (error) {
+        console.error(LOG, '拉取模型列表失败', error);
+        publishRawResponse(error?.rawResponse);
+        const detail = flattenMessage(error?.message ?? error, 200);
+        setStatus(`拉取模型失败：${detail}`);
+        toast.error(`拉取模型失败：${detail}`);
+    } finally {
+        if (button) {
+            button.textContent = prevLabel;
+            button.disabled = false;
+        }
     }
 }
 

@@ -16,6 +16,7 @@ import {
     describeEmptyCompletion,
     extractCompletionText,
     extractErrorMessage,
+    extractModelIds,
     findLastAiMessageId,
     formatDuration,
     isErrorCompletion,
@@ -703,6 +704,24 @@ test('isSilentReasoningExhaustion 识别空正文且存在 reasoning_content', (
         }),
         false,
     );
+});
+
+console.log('\n模型列表解析');
+
+test('extractModelIds 兼容 OpenAI data、models 与字符串数组并去重排序', () => {
+    assert.deepEqual(
+        extractModelIds({
+            data: [{ id: 'glm-5.2' }, { id: 'deepseek-v4.1' }, { id: 'glm-5.2' }, { id: '' }],
+        }),
+        ['deepseek-v4.1', 'glm-5.2'],
+    );
+    assert.deepEqual(
+        extractModelIds({
+            models: [{ name: 'qwen3-32b' }, 'gpt-4o-mini'],
+        }),
+        ['gpt-4o-mini', 'qwen3-32b'],
+    );
+    assert.deepEqual(extractModelIds(null), []);
 });
 
 // ---------------------------------------------------------------------------

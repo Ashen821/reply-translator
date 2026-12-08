@@ -805,6 +805,37 @@ export function extractErrorMessage(data) {
 }
 
 /**
+ * 从宿主 /status 或上游 /v1/models 返回体中提取去重并排序后的模型 ID 列表。
+ * 兼容 OpenAI `{ data: [{ id }] }`、ST `{ models: [...] }` 及纯字符串数组等常见结构。
+ * @param {any} data
+ * @returns {string[]}
+ */
+export function extractModelIds(data) {
+    if (!data) return [];
+    const list = Array.isArray(data)
+        ? data
+        : Array.isArray(data.data)
+            ? data.data
+            : Array.isArray(data.models)
+                ? data.models
+                : Array.isArray(data.data?.models)
+                    ? data.data.models
+                    : [];
+
+    const seen = new Set();
+    for (const item of list) {
+        let id = '';
+        if (typeof item === 'string') {
+            id = item.trim();
+        } else if (item && typeof item === 'object') {
+            id = String(item.id ?? item.name ?? item.model ?? '').trim();
+        }
+        if (id) seen.add(id);
+    }
+    return Array.from(seen).sort((a, b) => a.localeCompare(b));
+}
+
+/**
  * 模型返回了 200 但正文是空的——这几乎总是这几种原因之一，
  * 这里把能看出来的线索直接写成中文，免得用户对着「空内容」发呆。
  * @param {any} data
